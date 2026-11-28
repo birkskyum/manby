@@ -95,6 +95,10 @@ pub struct SinkSettings {
     pub tile_format: TileFormat,
     /// `argv[0]`, which starts the second line of some messages, as in tippecanoe.
     pub program: String,
+    /// Progress style (`Progress::Line` reports PMTiles assembly progress).
+    pub progress: crate::tiler::Progress,
+    /// `-U`: minimum seconds between progress updates.
+    pub progress_interval: f64,
 }
 
 impl Default for SinkSettings {
@@ -108,6 +112,8 @@ impl Default for SinkSettings {
             file_writers: 4,
             tile_format: TileFormat::Mvt,
             program: "tippecanoe".to_string(),
+            progress: crate::tiler::Progress::Off,
+            progress_interval: 0.0,
         }
     }
 }

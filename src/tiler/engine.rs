@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use tippecanoe::errors::{EXIT_ARGS, EXIT_IMPOSSIBLE, EXIT_INCOMPLETE};
@@ -14,7 +15,7 @@ use tippecanoe::tile::Strategy;
 
 use super::encode::{ValueCodes, key_slot};
 use super::make::{MakeParams, MakeResult, Thresholds, dropping_features, make_tile};
-use super::progress::Reporter;
+use super::progress::{PhaseProgress, Reporter};
 use super::read::{Parked, ReadParams, TileInput, read_tile, store_inputs};
 use super::util::Helpers;
 use super::{TileOptions, TileStats};
@@ -1736,10 +1737,17 @@ impl<'d, 's> Driver<'d, 's> {
 
         let spool = level.spool.clone().expect(LIVE);
         let tile_z = level.z as u8;
+        let phase = PhaseProgress::new(self.ctx.o.progress, self.ctx.o.progress_interval);
+        let label = format!("Writing z{}", tile_z);
         if self.sink.prefers_order() {
             let order = self.pool.install(|| level.order());
+            let total = order.len();
+            let show = phase.enabled() && total >= 10_000;
+            if show {
+                self.progress.finish();
+            }
             let mut buf = Vec::new();
-            for &i in &order {
+            for (done, &i) in order.iter().enumerate() {
                 let slot = &level.slots[i as usize];
                 if slot.flags & TILE != 0 {
                     slot.made()
@@ -1748,7 +1756,11 @@ impl<'d, 's> Driver<'d, 's> {
                         .write_tile(tile_z, slot.input.x, slot.input.y, &buf)?;
                     self.stats.tiles += 1;
                 }
+                if show && (done + 1) % 4096 == 0 {
+                    phase.percent(&label, (done + 1) as f64 / total as f64);
+                }
             }
+            phase.finish();
         } else {
             let mut order: Buf<(u64, u32)> = Buf::new();
             for (i, slot) in level.slots.iter().enumerate() {
@@ -1760,9 +1772,15 @@ impl<'d, 's> Driver<'d, 's> {
                 }
             }
             let tile_count = order.len() as u64;
+            let show = phase.enabled() && order.len() >= 10_000;
+            if show {
+                self.progress.finish();
+            }
+            let done_tiles = AtomicUsize::new(0);
             let slots = &level.slots;
             let sink = self.sink;
             let threads = self.threads.max(1);
+            let total = order.len();
             self.pool.install(|| -> crate::Result<()> {
                 order.par_sort_unstable();
                 let chunk = (order.len() / (threads * 16)).clamp(2048, 32768);
@@ -1776,10 +1794,16 @@ impl<'d, 's> Driver<'d, 's> {
                         let bytes = reader.read_slice(made.shard, at, len)?;
                         sink.write_tile(tile_z, slot.input.x, slot.input.y, bytes)?;
                     }
+                    if show {
+                        let done =
+                            done_tiles.fetch_add(group.len(), Ordering::Relaxed) + group.len();
+                        phase.percent(&label, done as f64 / total as f64);
+                    }
                     crate::buf::relieve();
                     Ok(())
                 })
             })?;
+            phase.finish();
             self.stats.tiles += tile_count;
         }
 

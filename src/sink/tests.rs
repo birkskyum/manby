@@ -580,6 +580,18 @@ fn directories_same_as_tippecanoe() {
             n
         );
     }
+    // Many highly compressible entries that still fit in a single root directory
+    // must match tippecanoe byte-for-byte without triggering leaf directories.
+    let uniform: Vec<tippecanoe::pmtiles::EntryV3> = (0..60_000u64)
+        .map(|i| tippecanoe::pmtiles::EntryV3::new(i, 0, 100, 1))
+        .collect();
+    let (root, leaves, _) = tippecanoe::pmtiles::make_root_leaves(
+        &compress,
+        tippecanoe::pmtiles::COMPRESSION_GZIP,
+        &uniform,
+    );
+    assert!(leaves.is_empty());
+    assert_eq!(super::pmtiles::make_root_leaves(&uniform), (root, leaves));
 }
 
 /// The `--tile-format=mlt` side of the sinks: the format in the metadata, the

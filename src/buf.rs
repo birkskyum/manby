@@ -304,6 +304,7 @@ pub fn relieve() {
         return;
     };
     if m.total <= budget / 8 * 7 {
+        PAGER.cooldown_until_ms.store(now + 2, Relaxed);
         return;
     }
     let trimmable_floor = (budget / 16).min(16 << 20);

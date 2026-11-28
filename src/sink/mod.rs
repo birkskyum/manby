@@ -66,6 +66,12 @@ pub trait TileSink: Send + Sync {
         let _ = extra;
         self.finish(metadata)
     }
+
+    /// Whether the sink benefits from receiving a zoom level's tiles serially
+    /// in `(x, y)` order rather than in parallel in storage order.
+    fn prefers_order(&self) -> bool {
+        false
+    }
 }
 
 /// How to prepare and write the output.

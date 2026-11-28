@@ -799,7 +799,7 @@ impl Level {
     /// The tiles in tippecanoe's order within a zoom.
     fn order(&self) -> Buf<u32> {
         let mut order: Buf<u32> = (0..self.slots.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| {
+        order.par_sort_unstable_by_key(|&i| {
             let s = &self.slots[i as usize];
             (s.input.x, s.input.y)
         });
@@ -837,6 +837,8 @@ impl Level {
 struct Driver<'d, 's> {
     ctx: &'s Ctx<'s>,
     sink: &'s dyn TileSink,
+    pool: &'s crate::pool::Pool,
+    threads: usize,
     scope: &'d rayon::Scope<'s>,
     tx: Sender<Done>,
     /// How many tasks the pool holds at once: enough that no thread waits for
@@ -879,6 +881,7 @@ pub fn drive<'s>(
     ctx: &'s Ctx<'s>,
     root: Option<TileInput>,
     sink: &'s dyn TileSink,
+    pool: &'s crate::pool::Pool,
     scope: &rayon::Scope<'s>,
     threads: usize,
 ) -> crate::Result<TileStats> {
@@ -894,6 +897,8 @@ pub fn drive<'s>(
     let mut d = Driver {
         ctx,
         sink,
+        pool,
+        threads,
         scope,
         tx,
         max_in_flight: (threads.max(1) * 4).min(tiles_at_once(o)),
@@ -1604,7 +1609,7 @@ impl<'d, 's> Driver<'d, 's> {
         if self.levels[k].err {
             return;
         }
-        let order = self.levels[k].order();
+        let order = self.pool.install(|| self.levels[k].order());
         let level = &mut self.levels[k];
 
         let mut next: Vec<TileInput> = Vec::new();
@@ -1689,7 +1694,6 @@ impl<'d, 's> Driver<'d, 's> {
     }
 
     fn finalize1(&mut self, k: usize) -> crate::Result<()> {
-        let order = self.levels[k].order();
         let level = &mut self.levels[k];
 
         // tippecanoe's tile with the most vertices at the maximum zoom, and
@@ -1731,15 +1735,52 @@ impl<'d, 's> Driver<'d, 's> {
         }
 
         let spool = level.spool.clone().expect(LIVE);
-        for &i in &order {
-            let slot = &level.slots[i as usize];
-            if slot.flags & TILE != 0 {
-                let stored = slot.made().stored(&spool, slot.record as u64);
-                let bytes = stored.load_sequential()?;
-                self.sink
-                    .write_tile(level.z as u8, slot.input.x, slot.input.y, &bytes)?;
-                self.stats.tiles += 1;
+        let tile_z = level.z as u8;
+        if self.sink.prefers_order() {
+            let order = self.pool.install(|| level.order());
+            let mut buf = Vec::new();
+            for &i in &order {
+                let slot = &level.slots[i as usize];
+                if slot.flags & TILE != 0 {
+                    slot.made()
+                        .read_into(&spool, slot.record as u64, &mut buf)?;
+                    self.sink
+                        .write_tile(tile_z, slot.input.x, slot.input.y, &buf)?;
+                    self.stats.tiles += 1;
+                }
             }
+        } else {
+            let mut order: Buf<(u64, u32)> = Buf::new();
+            for (i, slot) in level.slots.iter().enumerate() {
+                if slot.flags & TILE != 0 {
+                    order.push((slot.made_at + slot.record as u64, i as u32));
+                }
+                if i % (1 << 16) == 0 {
+                    crate::buf::relieve();
+                }
+            }
+            let tile_count = order.len() as u64;
+            let slots = &level.slots;
+            let sink = self.sink;
+            let threads = self.threads.max(1);
+            self.pool.install(|| -> crate::Result<()> {
+                order.par_sort_unstable();
+                let chunk = (order.len() / (threads * 16)).clamp(2048, 32768);
+                order.par_chunks(chunk).try_for_each(|group| {
+                    let mut reader = spool.reader();
+                    for &(_, i) in group {
+                        let slot = &slots[i as usize];
+                        let made = slot.made();
+                        let at = made.at + slot.record as u64;
+                        let len = (made.len - slot.record as u64) as usize;
+                        let bytes = reader.read_slice(made.shard, at, len)?;
+                        sink.write_tile(tile_z, slot.input.x, slot.input.y, bytes)?;
+                    }
+                    crate::buf::relieve();
+                    Ok(())
+                })
+            })?;
+            self.stats.tiles += tile_count;
         }
 
         self.tilestats.append(&mut level.tilestats);

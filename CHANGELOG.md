@@ -1,5 +1,20 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.13](https://github.com/birkskyum/manby/compare/v0.2.12...v0.2.13) - 2026-11-28
+
+### Added
+
+- *(progress)* Report progress while reading, ordering, finalizing, and writing PMTiles ([#114](https://github.com/birkskyum/manby/pull/114))
+
+### Fixed
+
+- *(memory)* Keep memory near --memory-budget during ingest, tiling, and PMTiles assembly ([#110](https://github.com/birkskyum/manby/pull/110))
+- *(options)* Accept GB/MB budget suffixes and default to half of available memory ([#109](https://github.com/birkskyum/manby/pull/109))
+
+### Faster or smaller
+
+- *(tiler)* Finalize spooled tiles in offset order in parallel and speed up PMTiles finish ([#112](https://github.com/birkskyum/manby/pull/112))
+
 ## [0.2.12](https://github.com/birkskyum/manby/compare/v0.2.11...v0.2.12) - 2026-11-28
 
 ### Fixed

@@ -238,8 +238,18 @@ fn parse_range(
 ) -> Chunk {
     let mut chunk = Chunk::new(layers);
     let input = &data[range.0..range.1];
-    geojson::parse(input, reading, &mut chunk, found_features);
+    // Normal chunks grow on the heap and settle once read so threads do not
+    // contend on the pager lock at every doubling; a huge whole-file fallback
+    // lets large vectors spill directly.
+    if input.len() <= (32 << 20) {
+        crate::buf::on_heap(|| {
+            geojson::parse(input, reading, &mut chunk, found_features);
+        });
+    } else {
+        geojson::parse(input, reading, &mut chunk, found_features);
+    }
     chunk.finish();
+    crate::buf::relieve();
     chunk
 }
 
@@ -256,8 +266,10 @@ fn read_units(
     threads: usize,
 ) -> Vec<Accepted> {
     let total: usize = units.iter().map(|u| u.end - u.start).sum();
+    let max_chunk = (reading.cfg.o.memory_budget() / (threads * 16).max(1) as u64)
+        .clamp(1 << 18, 1 << 24) as usize;
     let target = match reading.cfg.o.chunk_bytes {
-        0 => (total / (threads * 8).max(1)).clamp(1 << 18, 1 << 24),
+        0 => (total / (threads * 8).max(1)).clamp(1 << 18, max_chunk),
         n => n,
     };
 
@@ -377,7 +389,13 @@ impl Parts {
 
 /// Adds the accepted chunks of one input to `parts`, numbering their features
 /// as tippecanoe does and adding up the `-zg` sums in tippecanoe's order.
-fn add_chunks(parts: &mut Parts, units: &[Unit], chunks: Vec<Accepted>, unit_offset: usize) {
+fn add_chunks(
+    parts: &mut Parts,
+    units: &[Unit],
+    chunks: Vec<Accepted>,
+    unit_offset: usize,
+    max_samples: usize,
+) {
     let mut rank_in_unit: Vec<i64> = vec![0; units.len()];
     let mut unit_sums: Vec<(f64, f64)> = vec![(0.0, 0.0); units.len()];
     let mut segment_units: Vec<usize> = Vec::new();
@@ -413,6 +431,7 @@ fn add_chunks(parts: &mut Parts, units: &[Unit], chunks: Vec<Accepted>, unit_off
         // the sums are all they were for
         a.chunk.dist_terms = Buf::new();
         a.chunk.area_terms = Buf::new();
+        parts.take_stats(&mut a.chunk, max_samples);
         parts.chunks.push(Accepted { unit: a.unit, ..a });
     }
 
@@ -751,14 +770,10 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
         }
 
         let mut read_parallel_this: u8 = if options.read_parallel { b'\n' } else { 0 };
-        let mut data: Option<Data> = None;
-        if let Some(m) = map {
-            if m[0] == 0x1E {
-                read_parallel_this = 0x1E;
-            }
-            if read_parallel_this != 0 {
-                data = Some(Data::Map(m));
-            }
+        if let Some(ref m) = map
+            && m[0] == 0x1E
+        {
+            read_parallel_this = 0x1E;
         }
 
         let reading = geojson::Reading {
@@ -768,26 +783,36 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
             layername: &sources[layer].layer,
         };
 
-        let (units, sep, data) = if let Some(data) = data {
-            // A mapped file read in parallel segments.
-            let len = data.len();
-            let segs = segments(&data, 0, len, cpus, read_parallel_this);
-            let units: Vec<Unit> = (0..cpus)
-                .map(|i| Unit {
-                    start: segs[i],
-                    end: segs[i + 1],
-                    seq_base: segs[i] as i64 + overall_offset,
-                    segment: true,
-                    reader: i as u16,
-                })
-                .collect();
-            overall_offset += len as i64;
-            (units, read_parallel_this, data)
+        let (units, sep, data) = if let Some(m) = map {
+            let len = m.len();
+            if read_parallel_this != 0 {
+                // A mapped file read in parallel segments.
+                let segs = segments(&m, 0, len, cpus, read_parallel_this);
+                let units: Vec<Unit> = (0..cpus)
+                    .map(|i| Unit {
+                        start: segs[i],
+                        end: segs[i + 1],
+                        seq_base: segs[i] as i64 + overall_offset,
+                        segment: true,
+                        reader: i as u16,
+                    })
+                    .collect();
+                overall_offset += len as i64;
+                (units, read_parallel_this, Data::Map(m))
+            } else {
+                // A mapped file read as one serial stream, parsed in chunks
+                // without loading the whole file onto the heap.
+                let units = vec![Unit {
+                    start: 0,
+                    end: len,
+                    seq_base: overall_offset,
+                    segment: false,
+                    reader: 0,
+                }];
+                (units, b'\n', Data::Map(m))
+            }
         } else {
-            let gz = {
-                let n = &sources[layer].file;
-                n.len() > 3 && n.ends_with(".gz")
-            };
+            let gz = src.file.len() > 3 && src.file.ends_with(".gz");
             let bytes = match file {
                 Some(mut f) => read_all(&mut f, &reading_name, gz)?,
                 None => read_all(&mut std::io::stdin().lock(), &reading_name, gz)?,
@@ -871,7 +896,13 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
             })
             .collect();
         let read_now: i64 = accepted.iter().map(|a| a.chunk.features.len() as i64).sum();
-        add_chunks(&mut parts, &units, accepted, base);
+        add_chunks(
+            &mut parts,
+            &units,
+            accepted,
+            base,
+            options.max_tilestats_sample_values,
+        );
         unit_count += units.len();
 
         if let Some(start) = serial_end {
@@ -1665,14 +1696,27 @@ fn merge_tables(mut tables: Vec<Interner>) -> Merged {
             let total = grouped.iter().map(|(_, st)| st[s + 1] - st[s]).sum();
             let mut ids = Buf::with_capacity(total);
             let mut starts = Vec::with_capacity(tables.len() + 1);
-            for (t, (list, st)) in tables.iter().zip(&grouped) {
-                starts.push(ids.len());
-                for &local in &list[st[s]..st[s + 1]] {
-                    let (ty, b) = t.get(local);
-                    ids.push(table.intern(ty, b));
+            let mut fill = || {
+                for (t, (list, st)) in tables.iter().zip(&grouped) {
+                    starts.push(ids.len());
+                    for &local in &list[st[s]..st[s + 1]] {
+                        let (ty, b) = t.get(local);
+                        ids.push(table.intern(ty, b));
+                    }
                 }
+            };
+            if total <= (1 << 18) {
+                crate::buf::on_heap(&mut fill);
+            } else {
+                fill();
             }
             starts.push(ids.len());
+            table.stop_interning();
+            table.types.settle();
+            table.ends.settle();
+            table.bytes.settle();
+            ids.settle();
+            crate::buf::relieve();
             (table, ids, starts)
         })
         .collect();
@@ -1701,6 +1745,7 @@ fn merge_tables(mut tables: Vec<Interner>) -> Merged {
         })
         .collect();
 
+    drop(grouped);
     drop(tables);
     let mut values = Values::with_capacity(
         n as usize,
@@ -1708,6 +1753,7 @@ fn merge_tables(mut tables: Vec<Interner>) -> Merged {
     );
     for (t, _, _) in shards {
         values.append(&t.types, &t.ends, &t.bytes);
+        crate::buf::relieve();
     }
 
     (values, remap)

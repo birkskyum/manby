@@ -39,6 +39,76 @@ pub fn resident() -> Option<u64> {
     }
 }
 
+/// Process memory in bytes: `total` (RSS plus swap where reported) and
+/// `trimmable` (file-backed resident pages that unmapping can release, where
+/// reported separately).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryUse {
+    pub total: u64,
+    pub trimmable: Option<u64>,
+}
+
+/// Current process memory use, separating file-backed pages on Linux so the
+/// pager knows when untrimmable heap dominates and avoids useless trims.
+pub fn memory_use() -> Option<MemoryUse> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status")
+            && let Some(m) = parse_proc_status(&s)
+        {
+            return Some(m);
+        }
+        resident().map(|total| MemoryUse {
+            total,
+            trimmable: None,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        resident().map(|total| MemoryUse {
+            total,
+            trimmable: None,
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_status(s: &str) -> Option<MemoryUse> {
+    let mut rss: Option<u64> = None;
+    let mut rss_file: Option<u64> = None;
+    let mut rss_shmem: Option<u64> = None;
+    let mut swap: u64 = 0;
+    for line in s.lines() {
+        let parse_kb = |rest: &str| -> Option<u64> {
+            rest.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|kb| kb.saturating_mul(1024))
+        };
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = parse_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("RssFile:") {
+            rss_file = parse_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("RssShmem:") {
+            rss_shmem = parse_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+            swap = parse_kb(rest).unwrap_or(0);
+        }
+    }
+    let rss = rss?;
+    let trimmable = match (rss_file, rss_shmem) {
+        (Some(f), Some(sh)) => Some(f.saturating_add(sh)),
+        (Some(f), None) => Some(f),
+        (None, Some(sh)) => Some(sh),
+        (None, None) => None,
+    };
+    Some(MemoryUse {
+        total: rss.saturating_add(swap),
+        trimmable,
+    })
+}
+
 /// The process's memory counters on Windows.
 #[cfg(windows)]
 fn process_memory() -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {

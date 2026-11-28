@@ -1,7 +1,7 @@
 //! The order of work: zoom levels, the passes tippecanoe makes over a zoom
 //! level when a tile needs a stricter threshold, and the parallelism.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
@@ -560,6 +560,60 @@ impl Totals {
     }
 }
 
+/// A FIFO queue of tile indices backed by `Buf` so millions of queued tiles at
+/// high zooms can spill to the temporary file, with a small front stack for
+/// deferred big tiles.
+#[derive(Default)]
+struct TileQueue {
+    front: Vec<u32>,
+    back: Buf<u32>,
+    head: usize,
+}
+
+impl TileQueue {
+    fn is_empty(&self) -> bool {
+        self.front.is_empty() && self.head >= self.back.len()
+    }
+
+    fn push_back(&mut self, v: u32) {
+        self.back.push(v);
+    }
+
+    fn push_front(&mut self, v: u32) {
+        self.front.push(v);
+    }
+
+    fn pop_front(&mut self) -> Option<u32> {
+        if let Some(v) = self.front.pop() {
+            return Some(v);
+        }
+        if self.head < self.back.len() {
+            let v = self.back[self.head];
+            self.head += 1;
+            if self.head == self.back.len() {
+                self.back = Buf::new();
+                self.head = 0;
+            }
+            return Some(v);
+        }
+        None
+    }
+
+    fn back(&self) -> Option<&u32> {
+        if self.head < self.back.len() {
+            self.back.last()
+        } else {
+            self.front.first()
+        }
+    }
+
+    fn clear(&mut self) {
+        self.front.clear();
+        self.back = Buf::new();
+        self.head = 0;
+    }
+}
+
 /// One zoom level: the tiles that tippecanoe would read from one zoom's
 /// temporary files.
 struct Level {
@@ -575,7 +629,7 @@ struct Level {
     /// is the order of their slots, and with each the maximum zoom and
     /// `extend_zooms_max` when it was queued: from each tile in
     /// `spawn_limits` on, the index into `Driver::limits` there.
-    queue: VecDeque<u32>,
+    queue: TileQueue,
     spawn_limits: Vec<(u32, u16)>,
     /// The inputs kept whole rather than in the spool: the first tile's, and
     /// those whose bytes went to the memory budget's file as they were read.
@@ -640,7 +694,7 @@ impl Level {
             child_shards: 0,
             max_zoom_increment: 0,
             slots: Slots::default(),
-            queue: VecDeque::new(),
+            queue: TileQueue::default(),
             spawn_limits: Vec::new(),
             whole: Vec::new(),
             held: HashMap::new(),
@@ -743,8 +797,8 @@ impl Level {
     }
 
     /// The tiles in tippecanoe's order within a zoom.
-    fn order(&self) -> Vec<u32> {
-        let mut order: Vec<u32> = (0..self.slots.len() as u32).collect();
+    fn order(&self) -> Buf<u32> {
+        let mut order: Buf<u32> = (0..self.slots.len() as u32).collect();
         order.sort_unstable_by_key(|&i| {
             let s = &self.slots[i as usize];
             (s.input.x, s.input.y)
@@ -1155,7 +1209,7 @@ impl<'d, 's> Driver<'d, 's> {
                 // from the parents, which know which children they wrote,
                 // with x and y in 24 bits each and the children below
                 debug_assert!(prev.z <= MAX_ZOOM);
-                let mut parents: Vec<u64> = prev
+                let mut parents: Buf<u64> = prev
                     .slots
                     .iter()
                     .filter(|s| (s.flags >> CHILDREN) & 0xf != 0)
@@ -1183,12 +1237,19 @@ impl<'d, 's> Driver<'d, 's> {
                 // each tile's parent is the tile above it in the level before
                 let dz = (self.levels[k].z - prev.z) as u32;
                 let slots = &self.levels[k].slots;
-                let mut parents: Vec<(u32, u32)> = slots
+                let mut parents: Buf<(u32, u32)> = slots
                     .iter()
                     .map(|s| (s.input.x >> dz, s.input.y >> dz))
                     .collect();
                 parents.sort_unstable();
-                parents.dedup();
+                let mut unique = 0usize;
+                for i in 0..parents.len() {
+                    if unique == 0 || parents[i] != parents[unique - 1] {
+                        parents[unique] = parents[i];
+                        unique += 1;
+                    }
+                }
+                parents.truncate(unique);
                 for s in slots.iter() {
                     let (x, y) = (s.input.x, s.input.y);
                     let rank = parents.binary_search(&(x >> dz, y >> dz)).unwrap();

@@ -41,6 +41,8 @@ use super::{
 };
 use crate::buf::Buf;
 use crate::compress::gzip;
+use crate::tiler::Progress;
+use crate::tiler::progress::PhaseProgress;
 use crate::{Error, Result};
 
 /// The PMTiles tile type of MapLibre Tiles, added to the spec after
@@ -176,6 +178,8 @@ pub struct PmtilesSink {
     spill: OnceLock<std::result::Result<File, String>>,
     spill_len: AtomicU64,
     failed: AtomicBool,
+    progress: Progress,
+    progress_interval: f64,
 }
 
 impl PmtilesSink {
@@ -215,6 +219,8 @@ impl PmtilesSink {
             spill: OnceLock::new(),
             spill_len: AtomicU64::new(0),
             failed: AtomicBool::new(false),
+            progress: settings.progress,
+            progress_interval: settings.progress_interval,
         })
     }
 
@@ -373,7 +379,12 @@ impl TileSink for PmtilesSink {
             _ => None,
         };
 
-        let layout = Layout::new(&mut shards)?;
+        let phase = PhaseProgress::new(this.progress, this.progress_interval);
+        let layout = Layout::new(&mut shards, &phase)?;
+        let show = phase.enabled() && layout.addressed_tiles >= 10_000;
+        if show {
+            phase.message("Building PMTiles directories...");
+        }
         let metadata = tileset_metadata(metadata, this.tile_format);
         let archive = Archive::new(&layout, &metadata, extra, this.tile_compression);
         let order = layout.order;
@@ -405,6 +416,8 @@ impl TileSink for PmtilesSink {
             bytes += len(item);
         }
         pieces.push((start, order.len(), at, bytes));
+        let total_pieces = pieces.len();
+        let done_pieces = AtomicUsize::new(0);
         let gather = || {
             pieces
                 .into_par_iter()
@@ -415,6 +428,10 @@ impl TileSink for PmtilesSink {
                         shard.data_into(&shard.contents[n as usize], spill, &mut buf)?;
                     }
                     this.file.write_all_at(&buf, at)?;
+                    if show {
+                        let done = done_pieces.fetch_add(1, Ordering::Relaxed) + 1;
+                        phase.percent("Writing PMTiles", done as f64 / total_pieces as f64);
+                    }
                     crate::buf::relieve();
                     Ok(())
                 })
@@ -432,6 +449,7 @@ impl TileSink for PmtilesSink {
         };
         #[cfg(not(target_os = "macos"))]
         let gathered = gather();
+        phase.finish();
         gathered.map_err(write_error)?;
         Ok(())
     }
@@ -448,8 +466,12 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(shards: &mut [Shard]) -> Result<Layout> {
+    fn new(shards: &mut [Shard], phase: &PhaseProgress) -> Result<Layout> {
         let total_tiles: usize = shards.iter().map(|s| s.tiles.len()).sum();
+        let show = phase.enabled() && total_tiles >= 10_000;
+        if show {
+            phase.message("Sorting PMTiles index...");
+        }
         let mut tiles: Buf<(u64, u64)> = Buf::with_capacity(total_tiles);
         for (i, shard) in shards.iter_mut().enumerate() {
             let hi = (i as u64) << 32;
@@ -507,6 +529,9 @@ impl Layout {
                 offset += len as u64;
             }
             if k % (1 << 16) == 0 {
+                if show {
+                    phase.percent("Indexing PMTiles", (k + 1) as f64 / total_tiles as f64);
+                }
                 crate::buf::relieve();
             }
         }

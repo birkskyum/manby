@@ -149,6 +149,8 @@ pub fn run(options: &Options) -> Result<Summary> {
             memory_budget: (budget / 64).clamp(1 << 20, 16 << 20) as usize,
             program: o.program.clone(),
             tile_format: o.tile_format,
+            progress: tiler::Progress::from_options(&o),
+            progress_interval: o.progress_interval,
             ..Default::default()
         },
     )?;

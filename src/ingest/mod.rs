@@ -34,6 +34,7 @@ pub mod supercluster;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::RecordBatch;
 use rayon::prelude::*;
@@ -46,6 +47,7 @@ use crate::Error;
 use crate::buf::Buf;
 use crate::options::{Options, Source, os_message};
 use crate::store::{Attr, Chunked, Feature, FeatureStore, Geometry, Layer, Values};
+use crate::tiler::progress::PhaseProgress;
 
 /// The bytes of one input, mapped or read into memory.
 enum Data {
@@ -264,6 +266,7 @@ fn read_units(
     reading: &geojson::Reading<'_>,
     layers: &[String],
     threads: usize,
+    progress: &PhaseProgress,
 ) -> Vec<Accepted> {
     let total: usize = units.iter().map(|u| u.end - u.start).sum();
     let max_chunk = (reading.cfg.o.memory_budget() / (threads * 16).max(1) as u64)
@@ -283,6 +286,9 @@ fn read_units(
         })
         .collect();
 
+    let show_progress = progress.enabled() && total >= (1 << 20) && ranges.len() > 1;
+    let done_bytes = AtomicUsize::new(0);
+
     // the lines of each range are counted while its pages are at hand
     let chunks: Vec<(Chunk, i32)> = ranges
         .par_iter()
@@ -292,9 +298,16 @@ fn read_units(
             if mapped {
                 crate::mem::release_mapped(&data[r.0..r.1]);
             }
+            if show_progress {
+                let done = done_bytes.fetch_add(r.1 - r.0, Ordering::Relaxed) + (r.1 - r.0);
+                progress.percent("Reading", done as f64 / total as f64);
+            }
             (chunk, lines)
         })
         .collect();
+    if show_progress {
+        progress.finish();
+    }
 
     let mut accepted = Vec::new();
     let mut chunks = chunks.into_iter();
@@ -852,7 +865,18 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
         };
 
         let mapped = matches!(data, Data::Map(_));
-        let accepted = read_units(&data, mapped, &units, sep, &reading, &layer_names, threads);
+        let progress = PhaseProgress::from_options(options);
+        let accepted = read_units(
+            &data,
+            mapped,
+            &units,
+            sep,
+            &reading,
+            &layer_names,
+            threads,
+            &progress,
+        );
+        progress.finish();
 
         // Messages in the order of the input, and the first fatal error.
         let mut fatal = None;
@@ -936,7 +960,14 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
         add_superclusters(&mut parts, &cfg, &layer_names, unit_count, overall_offset);
     }
 
-    Ok(merge(parts, &sources, &layer_names, &layer_source, options))
+    let total_features: usize = parts.chunks.iter().map(|a| a.chunk.features.len()).sum();
+    let merge_progress = PhaseProgress::from_options(options);
+    if total_features >= 100_000 {
+        merge_progress.message("Merging attributes...");
+    }
+    let store = merge(parts, &sources, &layer_names, &layer_source, options);
+    merge_progress.finish();
+    Ok(store)
 }
 
 /// `--supercluster`: each layer's points, in input order, clustered as

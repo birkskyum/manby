@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 use tippecanoe::errors::{EXIT_EXISTS, EXIT_IMPOSSIBLE, EXIT_OPEN, EXIT_SQLITE, EXIT_WRITE};
 use tippecanoe::mbtiles::Metadata;
@@ -381,20 +382,21 @@ impl TileSink for PmtilesSink {
         let write_error = |e: std::io::Error| {
             Error::new(EXIT_WRITE, io_message(&this.path.to_string_lossy(), &e))
         };
-        let front = [
-            &archive.header[..],
-            &archive.root,
-            &archive.json,
-            &archive.leaves,
-        ]
-        .concat();
+        let head = [&archive.header[..], &archive.root, &archive.json].concat();
+        let leaves_off = head.len() as u64;
+        let data_off = leaves_off + archive.leaves.len() as u64;
+        this.file.write_all_at(&head, 0).map_err(write_error)?;
+        if !archive.leaves.is_empty() {
+            this.file
+                .write_all_at(&archive.leaves, leaves_off)
+                .map_err(write_error)?;
+        }
         drop(archive);
-        this.file.write_all_at(&front, 0).map_err(write_error)?;
 
         // The tile data, in pieces written in parallel at their final offsets.
         let len = |&(s, n): &(u32, u32)| shards[s as usize].contents[n as usize].len as u64;
         let mut pieces: Vec<(usize, usize, u64, u64)> = Vec::new();
-        let (mut start, mut at, mut bytes) = (0, front.len() as u64, 0u64);
+        let (mut start, mut at, mut bytes) = (0, data_off, 0u64);
         for (i, item) in order.iter().enumerate() {
             if bytes >= PIECE {
                 pieces.push((start, i, at, bytes));
@@ -412,12 +414,15 @@ impl TileSink for PmtilesSink {
                         let shard = &shards[s as usize];
                         shard.data_into(&shard.contents[n as usize], spill, &mut buf)?;
                     }
-                    this.file.write_all_at(&buf, at)
+                    this.file.write_all_at(&buf, at)?;
+                    crate::buf::relieve();
+                    Ok(())
                 })
         };
         // Reads of one file do not overlap on macOS (152,000 random reads
         // take 0.1 s on one thread and 0.15 s on eighteen), so spilled tiles
-        // are read back by two threads; more only wait for each other.
+        // are read back by two threads there; on other platforms use the pool.
+        #[cfg(target_os = "macos")]
         let gathered = match spill {
             Some(_) => match rayon::ThreadPoolBuilder::new().num_threads(2).build() {
                 Ok(pool) => pool.install(gather),
@@ -425,6 +430,8 @@ impl TileSink for PmtilesSink {
             },
             None => gather(),
         };
+        #[cfg(not(target_os = "macos"))]
+        let gathered = gather();
         gathered.map_err(write_error)?;
         Ok(())
     }
@@ -521,7 +528,7 @@ struct Archive {
     header: Vec<u8>,
     root: Vec<u8>,
     json: Vec<u8>,
-    leaves: Vec<u8>,
+    leaves: Buf<u8>,
 }
 
 impl Archive {
@@ -531,7 +538,7 @@ impl Archive {
         extra: &[(String, String)],
         tile_compression: bool,
     ) -> Archive {
-        let (root, leaves) = make_root_leaves(&layout.entries);
+        let (root, leaves) = make_root_leaves_buf(&layout.entries);
         let json = metadata_json(m, extra);
 
         let mut header = HeaderV3 {
@@ -583,46 +590,153 @@ impl Archive {
     }
 }
 
-/// tippecanoe's `make_root_leaves()` with gzip, making the same bytes, but
-/// with the leaves compressed in parallel, and the trial of a root directory
-/// without leaves made at the same time as the first try with leaves.
-pub fn make_root_leaves(entries: &[EntryV3]) -> (Vec<u8>, Vec<u8>) {
-    let (whole, mut built) = rayon::join(
-        || gzip(&pmtiles::serialize_directory(entries), false),
-        || build_root_leaves(entries, 4096),
-    );
-    if whole.len() <= 16384 - 127 {
-        return (whole, Vec::new());
+const ROOT_DIR_LIMIT: usize = 16384 - 127;
+
+#[inline]
+fn push_varint(buf: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        buf.push(((value & 0x7f) as u8) | 0x80);
+        value >>= 7;
     }
-    let mut leaf_size = 4096;
-    while built.0.len() >= 16384 - 127 {
-        leaf_size *= 2;
-        built = build_root_leaves(entries, leaf_size);
-    }
-    built
+    buf.push(value as u8);
 }
 
-/// tippecanoe's `build_root_leaves()` with gzip, the leaves compressed in parallel.
-pub(crate) fn build_root_leaves(entries: &[EntryV3], leaf_size: usize) -> (Vec<u8>, Vec<u8>) {
-    let leaves: Vec<Vec<u8>> = entries
+/// Streams PMTiles v3 directory serialization through gzip and aborts as soon
+/// as the compressed output exceeds `limit` bytes, avoiding gigabytes of work
+/// when millions of entries cannot fit in a single root directory.
+fn gzip_directory_if_fits(entries: &[EntryV3], limit: usize) -> Option<Vec<u8>> {
+    let mut comp = Compress::new_gzip(Compression::new(6), 15);
+    let mut out = Vec::with_capacity(limit + 64);
+    let mut stage = Vec::with_capacity(16 << 10);
+
+    let flush_stage = |stage: &mut Vec<u8>, comp: &mut Compress, out: &mut Vec<u8>| -> bool {
+        let mut pos = 0;
+        while pos < stage.len() {
+            let before = comp.total_in();
+            comp.compress_vec(&stage[pos..], out, FlushCompress::None)
+                .expect("deflate cannot fail with these settings");
+            pos += (comp.total_in() - before) as usize;
+            if out.len() > limit {
+                return false;
+            }
+            if pos < stage.len() {
+                out.reserve(1024);
+            }
+        }
+        stage.clear();
+        true
+    };
+
+    push_varint(&mut stage, entries.len() as u64);
+
+    let mut last_id = 0u64;
+    for entry in entries {
+        push_varint(&mut stage, entry.tile_id.wrapping_sub(last_id));
+        last_id = entry.tile_id;
+        if stage.len() >= (16 << 10) - 16 && !flush_stage(&mut stage, &mut comp, &mut out) {
+            return None;
+        }
+    }
+    for entry in entries {
+        push_varint(&mut stage, entry.run_length as u64);
+        if stage.len() >= (16 << 10) - 16 && !flush_stage(&mut stage, &mut comp, &mut out) {
+            return None;
+        }
+    }
+    for entry in entries {
+        push_varint(&mut stage, entry.length as u64);
+        if stage.len() >= (16 << 10) - 16 && !flush_stage(&mut stage, &mut comp, &mut out) {
+            return None;
+        }
+    }
+    for i in 0..entries.len() {
+        if i > 0
+            && entries[i].offset
+                == entries[i - 1]
+                    .offset
+                    .wrapping_add(entries[i - 1].length as u64)
+        {
+            push_varint(&mut stage, 0);
+        } else {
+            push_varint(&mut stage, entries[i].offset.wrapping_add(1));
+        }
+        if stage.len() >= (16 << 10) - 16 && !flush_stage(&mut stage, &mut comp, &mut out) {
+            return None;
+        }
+    }
+    if !stage.is_empty() && !flush_stage(&mut stage, &mut comp, &mut out) {
+        return None;
+    }
+
+    loop {
+        let status = comp
+            .compress_vec(&[], &mut out, FlushCompress::Finish)
+            .expect("deflate cannot fail with these settings");
+        if out.len() > limit {
+            return None;
+        }
+        if status == Status::StreamEnd {
+            break;
+        }
+        out.reserve(1024);
+    }
+    Some(out)
+}
+
+/// tippecanoe's `make_root_leaves()` with gzip, making the same bytes, with
+/// early abort for the root-only check and leaves compressed in parallel.
+pub fn make_root_leaves(entries: &[EntryV3]) -> (Vec<u8>, Vec<u8>) {
+    let (root, leaves) = make_root_leaves_buf(entries);
+    (root, leaves.to_vec())
+}
+
+fn make_root_leaves_buf(entries: &[EntryV3]) -> (Vec<u8>, Buf<u8>) {
+    if let Some(whole) = gzip_directory_if_fits(entries, ROOT_DIR_LIMIT) {
+        return (whole, Buf::new());
+    }
+    let mut leaf_size = 4096;
+    loop {
+        if let Some(built) = try_build_root_leaves(entries, leaf_size) {
+            return built;
+        }
+        leaf_size *= 2;
+    }
+}
+
+/// Compresses leaves of `leaf_size` entries in parallel and returns `(root,
+/// leaves)` only when the root directory fits under `ROOT_DIR_LIMIT`.
+fn try_build_root_leaves(entries: &[EntryV3], leaf_size: usize) -> Option<(Vec<u8>, Buf<u8>)> {
+    let mut leaves: Vec<Vec<u8>> = entries
         .par_chunks(leaf_size)
         .map(|leaf| gzip(&pmtiles::serialize_directory(leaf), false))
         .collect();
     let mut root_entries = Vec::with_capacity(leaves.len());
-    let mut leaves_bytes = Vec::with_capacity(leaves.iter().map(|l| l.len()).sum());
+    let mut total_bytes = 0usize;
     for (i, leaf) in leaves.iter().enumerate() {
         root_entries.push(EntryV3::new(
             entries[i * leaf_size].tile_id,
-            leaves_bytes.len() as u64,
+            total_bytes as u64,
             leaf.len() as u32,
             0,
         ));
-        leaves_bytes.extend_from_slice(leaf);
+        total_bytes += leaf.len();
     }
-    (
-        gzip(&pmtiles::serialize_directory(&root_entries), false),
-        leaves_bytes,
-    )
+    let root = gzip(&pmtiles::serialize_directory(&root_entries), false);
+    if root.len() >= ROOT_DIR_LIMIT {
+        return None;
+    }
+    let mut leaves_bytes = Buf::with_capacity(total_bytes);
+    let mut copied = 0usize;
+    for leaf in &mut leaves {
+        leaves_bytes.extend_from_slice(leaf);
+        copied += leaf.len();
+        *leaf = Vec::new();
+        if copied >= (4 << 20) {
+            copied = 0;
+            crate::buf::relieve();
+        }
+    }
+    Some((root, leaves_bytes))
 }
 
 fn out(state: &mut JsonWriter<'_>, k: &str, v: &str) {

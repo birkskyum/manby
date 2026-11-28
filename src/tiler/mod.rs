@@ -372,5 +372,5 @@ pub fn tile_with(
     if topts.timing {
         eprintln!("setup {:.3}s", started.elapsed().as_secs_f64());
     }
-    pool.in_place_scope(|scope| engine::drive(&ctx, root, sink, scope, threads))
+    pool.in_place_scope(|scope| engine::drive(&ctx, root, sink, &pool, scope, threads))
 }

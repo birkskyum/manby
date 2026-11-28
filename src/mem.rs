@@ -629,6 +629,100 @@ impl Spool {
             _ => file.read_exact_at(out, at).map_err(err),
         }
     }
+
+    /// A reader that holds the last region it touched, for scanning many
+    /// items of this spool in offset order without contending on `cache`.
+    pub fn reader(&self) -> SpoolReader<'_> {
+        SpoolReader {
+            spool: self,
+            region_start: 0,
+            buf: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+}
+
+/// Cursor over a [`Spool`] that caches the single region it last read, so
+/// offset-ordered reads touch each file region at most once.
+pub struct SpoolReader<'a> {
+    spool: &'a Spool,
+    region_start: u64,
+    buf: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl SpoolReader<'_> {
+    /// Returns the `len` bytes stored at `at` (written via `shard`).
+    pub fn read_slice(&mut self, shard: u32, at: u64, len: usize) -> crate::Result<&[u8]> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        if self.scratch.capacity() > REGION {
+            self.scratch = Vec::new();
+        }
+        let n = len as u64;
+        let within = |start: u64, rlen: usize| at >= start && at + n <= start + rlen as u64;
+        if within(self.region_start, self.buf.len()) {
+            let from = (at - self.region_start) as usize;
+            return Ok(&self.buf[from..from + len]);
+        }
+        if let Some(region) = self.spool.shards.get(shard as usize) {
+            let region = region.lock().unwrap();
+            if let Some(r) = region.as_ref()
+                && within(r.start, r.buf.len())
+            {
+                self.buf.clear();
+                self.buf.extend_from_slice(&r.buf);
+                self.region_start = r.start;
+                let from = (at - self.region_start) as usize;
+                return Ok(&self.buf[from..from + len]);
+            }
+        }
+        {
+            let kept = self.spool.kept.read().unwrap();
+            if let Some((&start, buf)) = kept.range(..=at).next_back()
+                && within(start, buf.len())
+            {
+                if buf.len() <= REGION {
+                    self.buf.clear();
+                    self.buf.extend_from_slice(buf);
+                    self.region_start = start;
+                    let from = (at - self.region_start) as usize;
+                    return Ok(&self.buf[from..from + len]);
+                }
+                let from = (at - start) as usize;
+                self.scratch.clear();
+                self.scratch.extend_from_slice(&buf[from..from + len]);
+                return Ok(&self.scratch);
+            }
+        }
+        let region = self
+            .spool
+            .written
+            .read()
+            .unwrap()
+            .range(..=at)
+            .next_back()
+            .map(|(&s, &l)| (s, l));
+        let file = self.spool.file()?;
+        let err = |e: std::io::Error| {
+            Error::new(EXIT_READ, format!("{}: {}", self.spool.dir.display(), e))
+        };
+        match region {
+            Some((start, rlen)) if rlen <= REGION && within(start, rlen) => {
+                self.buf.resize(rlen, 0);
+                file.read_exact_at(&mut self.buf, start).map_err(err)?;
+                self.region_start = start;
+                let from = (at - start) as usize;
+                Ok(&self.buf[from..from + len])
+            }
+            _ => {
+                self.scratch.resize(len, 0);
+                file.read_exact_at(&mut self.scratch, at).map_err(err)?;
+                Ok(&self.scratch)
+            }
+        }
+    }
 }
 
 impl Drop for Spool {
@@ -674,6 +768,17 @@ impl Place {
     pub fn read(&self, spool: &Spool, out: &mut [u8]) -> crate::Result<()> {
         debug_assert!(out.len() as u64 <= self.len);
         spool.read(self.shard, self.at, out, false)
+    }
+
+    /// Reads the bytes from `skip` on into `out`, reusing its allocation.
+    pub fn read_into(&self, spool: &Spool, skip: u64, out: &mut Vec<u8>) -> crate::Result<()> {
+        debug_assert!(skip <= self.len);
+        let len = (self.len - skip) as usize;
+        out.resize(len, 0);
+        if len > 0 {
+            spool.read(self.shard, self.at + skip, out, false)?;
+        }
+        Ok(())
     }
 
     /// The shard in a byte, for records that keep places by the million.
@@ -846,5 +951,47 @@ mod tests {
         let budget = default_memory_budget();
         assert!(budget > 0);
         assert!(budget <= limit / 2);
+    }
+
+    #[test]
+    fn spool_reader_reads_kept_written_shard_and_large_items() {
+        let dir = std::env::temp_dir();
+        // Allowance large enough for one kept region (256 KiB), forcing later
+        // regions and large items to spill to the temporary file.
+        let rest = Rest::new(REGION);
+        let spool = Spool::new(&dir, &rest);
+
+        let mut expected: Vec<(Place, Vec<u8>)> = Vec::new();
+        // 1. Small items spanning kept, written, and active shard regions.
+        for i in 0..800u32 {
+            let data: Vec<u8> = (0..(500 + (i % 400) as usize))
+                .map(|j| ((i as usize + j) % 251) as u8)
+                .collect();
+            let place = spool.store(&data).unwrap().place_in(&spool).unwrap();
+            expected.push((place, data));
+        }
+        // 2. Empty item.
+        let empty_place = spool.store(&[]).unwrap().place_in(&spool).unwrap();
+        expected.push((empty_place, Vec::new()));
+        // 3. Large item (>= REGION / 4) that bypasses shards.
+        let large: Vec<u8> = (0..(REGION + 1234)).map(|j| (j % 251) as u8).collect();
+        let large_place = spool.store(&large).unwrap().place_in(&spool).unwrap();
+        expected.push((large_place, large));
+
+        expected.sort_by_key(|(p, _)| p.at);
+        let mut reader = spool.reader();
+        for (place, want) in &expected {
+            let got = reader
+                .read_slice(place.shard, place.at, place.len as usize)
+                .unwrap();
+            assert_eq!(got, want.as_slice());
+        }
+        // Also verify Place::read_into with a non-zero skip.
+        let mut scratch = Vec::new();
+        for (place, want) in &expected {
+            let skip = (want.len() / 3) as u64;
+            place.read_into(&spool, skip, &mut scratch).unwrap();
+            assert_eq!(scratch.as_slice(), &want[skip as usize..]);
+        }
     }
 }

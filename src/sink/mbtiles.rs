@@ -217,6 +217,10 @@ impl TileSink for MbtilesSink {
         };
         sent.and(joined)
     }
+
+    fn prefers_order(&self) -> bool {
+        true
+    }
 }
 
 /// tippecanoe's `mbtiles_open`, returning errors instead of exiting. With

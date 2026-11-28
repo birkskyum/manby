@@ -191,9 +191,10 @@ pub fn run(options: &Options) -> Result<Summary> {
         }
     }
 
+    let features = store.features.len() as u64;
     let inputs = MetaInputs::new(&o, &plan, &store);
     let metadata = inputs.metadata(&o.tileset_name(), &stats);
-    match split {
+    let extra = match split {
         Some((s, zoom, ranges)) => {
             let tiling = stats.shard.clone().unwrap_or_default();
             if !tiling.again.is_empty() {
@@ -211,13 +212,15 @@ pub fn run(options: &Options) -> Result<Summary> {
             };
             let mut extra = record.meta.extra();
             extra.push((shard::KEY.to_string(), record.to_json()));
-            sink.finish_with(&metadata, &extra)?;
+            extra
         }
-        None => sink.finish_with(&metadata, &inputs.extra())?,
-    }
+        None => inputs.extra(),
+    };
+    drop(store);
+    sink.finish_with(&metadata, &extra)?;
 
     Ok(Summary {
-        features: store.features.len() as u64,
+        features,
         tiles: stats.tiles,
         minzoom,
         maxzoom,

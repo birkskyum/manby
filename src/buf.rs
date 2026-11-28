@@ -21,13 +21,18 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::Instant;
 
 /// Vectors smaller than this always take heap memory.
 const FILE_MIN: usize = 64 << 10;
 /// File regions are multiples of this.
 const GRANULE: usize = 1 << 16;
 const PAGER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+/// Pause after a full trim sweep that could not bring memory under budget,
+/// so workers do not serialize on useless trims when untrimmable heap dominates.
+const COOLDOWN_MS: u64 = 50;
+const COOLDOWN_STUCK_MS: u64 = 100;
 
 struct Pager {
     budget: AtomicU64,
@@ -36,8 +41,16 @@ struct Pager {
     /// Heap bytes held by vectors of at least `FILE_MIN` bytes.
     heap: AtomicU64,
     trims: AtomicU64,
+    /// Monotonic milliseconds since `EPOCH` before which `relieve` backs off.
+    cooldown_until_ms: AtomicU64,
     state: Mutex<PagerState>,
     started: Once,
+}
+
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 struct PagerState {
@@ -58,6 +71,7 @@ static PAGER: Pager = Pager {
     mapping: AtomicBool::new(false),
     heap: AtomicU64::new(0),
     trims: AtomicU64::new(0),
+    cooldown_until_ms: AtomicU64::new(0),
     state: Mutex::new(PagerState {
         dir: None,
         file: None,
@@ -75,6 +89,7 @@ static PAGER: Pager = Pager {
 pub fn set_budget(budget: u64, dir: &Path) {
     PAGER.state.lock().unwrap().dir = Some(dir.to_path_buf());
     PAGER.budget.store(budget, Relaxed);
+    PAGER.cooldown_until_ms.store(0, Relaxed);
 }
 
 /// What the file holds and how often the pager took its pages out of
@@ -280,46 +295,88 @@ pub fn relieve() {
     if !PAGER.mapping.load(Relaxed) {
         return;
     }
-    let budget = PAGER.budget.load(Relaxed);
-    let Some(r) = crate::mem::resident() else {
-        return;
-    };
-    if r <= budget / 8 * 7 {
+    let now = now_ms();
+    if now < PAGER.cooldown_until_ms.load(Relaxed) {
         return;
     }
-    let state = if r > budget {
+    let budget = PAGER.budget.load(Relaxed);
+    let Some(m) = crate::mem::memory_use() else {
+        return;
+    };
+    if m.total <= budget / 8 * 7 {
+        return;
+    }
+    let trimmable_floor = (budget / 16).min(16 << 20);
+    if m.trimmable.is_some_and(|f| f <= trimmable_floor) {
+        PAGER.cooldown_until_ms.store(now + COOLDOWN_MS, Relaxed);
+        return;
+    }
+    let state = if m.total > budget {
         Some(PAGER.state.lock().unwrap())
     } else {
         PAGER.state.try_lock().ok()
     };
-    if let Some(mut s) = state
-        && crate::mem::resident().is_some_and(|r| r > budget / 8 * 7)
-    {
-        trim_locked(&mut s, budget / 2);
+    if let Some(mut s) = state {
+        let now = now_ms();
+        if now < PAGER.cooldown_until_ms.load(Relaxed) {
+            return;
+        }
+        let Some(before) = crate::mem::memory_use() else {
+            return;
+        };
+        if before.total <= budget / 8 * 7 {
+            return;
+        }
+        if before.trimmable.is_some_and(|f| f <= trimmable_floor) {
+            PAGER.cooldown_until_ms.store(now + COOLDOWN_MS, Relaxed);
+            return;
+        }
+        let reached_target = trim_locked(&mut s, budget / 2, trimmable_floor);
+        if !reached_target
+            && let Some(after) = crate::mem::memory_use()
+            && after.total > budget / 8 * 7
+        {
+            let freed = before.total.saturating_sub(after.total);
+            let pause = if freed < (4 << 20) {
+                COOLDOWN_STUCK_MS
+            } else {
+                COOLDOWN_MS
+            };
+            PAGER.cooldown_until_ms.store(now_ms() + pause, Relaxed);
+        }
     }
 }
 
 /// Takes the pages of all the file storage out of the process's memory.
 pub fn trim() {
-    trim_locked(&mut PAGER.state.lock().unwrap(), 0);
+    trim_locked(&mut PAGER.state.lock().unwrap(), 0, 0);
 }
 
-/// Maps file regions afresh, going round them from where the last trim
-/// stopped, until resident memory is down to `target`.
-fn trim_locked(s: &mut PagerState, target: u64) {
-    let Some(f) = &s.file else { return };
+/// Maps file regions afresh (or advises them unneeded on Linux), going round
+/// them from where the last trim stopped, until memory is down to `target` or
+/// file-backed resident memory is down to `trimmable_floor`. Returns whether
+/// the stop condition was reached before exhausting all regions.
+fn trim_locked(s: &mut PagerState, target: u64, trimmable_floor: u64) -> bool {
+    let Some(f) = &s.file else { return true };
     let from = s.cursor;
     let mut last = None;
+    let mut reached = false;
     for (k, (&addr, &(off, len))) in s
         .regions
         .range(from..)
         .chain(s.regions.range(..from))
         .enumerate()
     {
-        // SAFETY: the range is a live mapping of the same range of the file,
-        // which this replaces at once while the state is locked. The pages
-        // are the file's, so the contents stay as they are.
-        #[cfg(unix)]
+        // SAFETY: the range is a live shared mapping of the file; on Linux
+        // MADV_DONTNEED drops the PTEs under a read mmap_lock while keeping
+        // the file's pages intact, and on other Unixes MAP_FIXED replaces the
+        // mapping with the same file range.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = (f, off);
+            libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         unsafe {
             libc::mmap(
                 addr as *mut libc::c_void,
@@ -328,17 +385,23 @@ fn trim_locked(s: &mut PagerState, target: u64) {
                 libc::MAP_SHARED | libc::MAP_FIXED,
                 f.as_raw_fd(),
                 off as libc::off_t,
-            )
-        };
+            );
+        }
         // SAFETY: unlocking pages that are not locked takes them out of the
         // working set; the view and its contents stay as they are.
         #[cfg(windows)]
         unsafe {
             let _ = (f, off);
-            windows_sys::Win32::System::Memory::VirtualUnlock(addr as *const libc::c_void, len)
-        };
+            windows_sys::Win32::System::Memory::VirtualUnlock(addr as *const libc::c_void, len);
+        }
         last = Some(addr);
-        if target > 0 && k % 4 == 3 && crate::mem::resident().is_some_and(|r| r <= target) {
+        if target > 0
+            && k % 4 == 3
+            && crate::mem::memory_use().is_some_and(|m| {
+                m.total <= target || m.trimmable.is_some_and(|f| f <= trimmable_floor)
+            })
+        {
+            reached = true;
             break;
         }
     }
@@ -346,6 +409,7 @@ fn trim_locked(s: &mut PagerState, target: u64) {
         s.cursor = a + 1;
     }
     PAGER.trims.fetch_add(1, Relaxed);
+    reached
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -795,5 +859,13 @@ mod tests {
         trim();
         assert_eq!(b[3 << 19], 7);
         assert_eq!(b[(3 << 19) - 1], (3 << 19) - 1);
+    }
+
+    #[test]
+    fn parses_linux_proc_status() {
+        let status = "Name:\tmanby\nVmRSS:\t  3600000 kB\nRssAnon:\t  3000000 kB\nRssFile:\t   500000 kB\nRssShmem:\t   100000 kB\nVmSwap:\t  1700000 kB\n";
+        let m = crate::mem::parse_proc_status(status).unwrap();
+        assert_eq!(m.total, (3_600_000 + 1_700_000) * 1024);
+        assert_eq!(m.trimmable, Some((500_000 + 100_000) * 1024));
     }
 }

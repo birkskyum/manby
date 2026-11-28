@@ -38,6 +38,7 @@ use super::{
     SinkSettings, TileSink, check_tile, first_tile_id, io_message, tileset_metadata,
     to_string_double,
 };
+use crate::buf::Buf;
 use crate::compress::gzip;
 use crate::{Error, Result};
 
@@ -92,10 +93,10 @@ impl Hasher for HashHasher {
 #[derive(Default)]
 struct Shard {
     index: HashMap<u128, u32, BuildHasherDefault<HashHasher>>,
-    contents: Vec<Content>,
+    contents: Buf<Content>,
     chunks: Vec<Vec<u8>>,
     /// (tile id, content number in this shard)
-    tiles: Vec<(u64, u32)>,
+    tiles: Buf<(u64, u32)>,
     /// Spilled tiles not yet written to the spill file, and their content numbers.
     batch: Vec<u8>,
     batched: Vec<u32>,
@@ -331,7 +332,14 @@ impl TileSink for PmtilesSink {
         }
         let range = first_tile_id(z)..first_tile_id(z + 1);
         for i in 0..SHARDS {
-            self.lock(i).tiles.retain(|t| !range.contains(&t.0));
+            let mut shard = self.lock(i);
+            let mut kept = Buf::new();
+            for &(id, n) in shard.tiles.iter() {
+                if !range.contains(&id) {
+                    kept.push((id, n));
+                }
+            }
+            shard.tiles = kept;
         }
         Ok(())
     }
@@ -353,6 +361,7 @@ impl TileSink for PmtilesSink {
             .map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
             .collect();
         for shard in &mut shards {
+            shard.index = HashMap::default();
             if !shard.batch.is_empty() {
                 let (bytes, at) = shard.take_batch(&this.spill_len);
                 this.spill_write(&bytes, at)?;
@@ -363,9 +372,11 @@ impl TileSink for PmtilesSink {
             _ => None,
         };
 
-        let layout = Layout::new(&shards)?;
+        let layout = Layout::new(&mut shards)?;
         let metadata = tileset_metadata(metadata, this.tile_format);
         let archive = Archive::new(&layout, &metadata, extra, this.tile_compression);
+        let order = layout.order;
+        drop(layout.entries);
 
         let write_error = |e: std::io::Error| {
             Error::new(EXIT_WRITE, io_message(&this.path.to_string_lossy(), &e))
@@ -377,26 +388,27 @@ impl TileSink for PmtilesSink {
             &archive.leaves,
         ]
         .concat();
+        drop(archive);
         this.file.write_all_at(&front, 0).map_err(write_error)?;
 
         // The tile data, in pieces written in parallel at their final offsets.
         let len = |&(s, n): &(u32, u32)| shards[s as usize].contents[n as usize].len as u64;
         let mut pieces: Vec<(usize, usize, u64, u64)> = Vec::new();
         let (mut start, mut at, mut bytes) = (0, front.len() as u64, 0u64);
-        for (i, item) in layout.order.iter().enumerate() {
+        for (i, item) in order.iter().enumerate() {
             if bytes >= PIECE {
                 pieces.push((start, i, at, bytes));
                 (start, at, bytes) = (i, at + bytes, 0);
             }
             bytes += len(item);
         }
-        pieces.push((start, layout.order.len(), at, bytes));
+        pieces.push((start, order.len(), at, bytes));
         let gather = || {
             pieces
                 .into_par_iter()
                 .try_for_each(|(from, to, at, bytes)| {
                     let mut buf = Vec::with_capacity(bytes as usize);
-                    for &(s, n) in &layout.order[from..to] {
+                    for &(s, n) in &order[from..to] {
                         let shard = &shards[s as usize];
                         shard.data_into(&shard.contents[n as usize], spill, &mut buf)?;
                     }
@@ -421,24 +433,26 @@ impl TileSink for PmtilesSink {
 /// The tiles in tile-id order, the directory entries tippecanoe's conversion
 /// makes for them, and the order the distinct tiles are written in.
 struct Layout {
-    entries: Vec<EntryV3>,
+    entries: Buf<EntryV3>,
     /// (shard, content number) of each distinct tile, in archive order.
-    order: Vec<(u32, u32)>,
+    order: Buf<(u32, u32)>,
     addressed_tiles: u64,
     tile_data_bytes: u64,
 }
 
 impl Layout {
-    fn new(shards: &[Shard]) -> Result<Layout> {
-        let mut tiles: Vec<(u64, u64)> =
-            Vec::with_capacity(shards.iter().map(|s| s.tiles.len()).sum());
-        for (i, shard) in shards.iter().enumerate() {
-            tiles.extend(
-                shard
-                    .tiles
-                    .iter()
-                    .map(|&(id, n)| (id, (i as u64) << 32 | n as u64)),
-            );
+    fn new(shards: &mut [Shard]) -> Result<Layout> {
+        let total_tiles: usize = shards.iter().map(|s| s.tiles.len()).sum();
+        let mut tiles: Buf<(u64, u64)> = Buf::with_capacity(total_tiles);
+        for (i, shard) in shards.iter_mut().enumerate() {
+            let hi = (i as u64) << 32;
+            for (k, &(id, n)) in shard.tiles.iter().enumerate() {
+                tiles.push((id, hi | n as u64));
+                if k % (1 << 16) == 0 {
+                    crate::buf::relieve();
+                }
+            }
+            shard.tiles = Buf::new();
         }
         tiles.par_sort_unstable();
         if let Some(w) = tiles.windows(2).find(|w| w[0].0 == w[1].0) {
@@ -452,21 +466,26 @@ impl Layout {
             ));
         }
 
-        let mut offsets: Vec<Vec<u64>> = shards
-            .iter()
-            .map(|s| vec![u64::MAX; s.contents.len()])
-            .collect();
-        let mut entries: Vec<EntryV3> = Vec::with_capacity(tiles.len());
-        let mut order: Vec<(u32, u32)> = Vec::new();
+        let mut content_base = Vec::with_capacity(shards.len());
+        let mut total_contents = 0usize;
+        for s in shards.iter() {
+            content_base.push(total_contents);
+            total_contents += s.contents.len();
+        }
+        let mut offsets: Buf<u64> = Buf::new();
+        offsets.resize(total_contents, u64::MAX);
+        let mut entries: Buf<EntryV3> = Buf::with_capacity(tiles.len());
+        let mut order: Buf<(u32, u32)> = Buf::with_capacity(total_contents);
         let mut offset: u64 = 0;
 
         // As in mbtiles_map_image_to_pmtiles(), including that a run only
         // grows while the tile follows the run's first tile, so no run is
         // longer than 2.
-        for &(tile_id, key) in &tiles {
+        for (k, &(tile_id, key)) in tiles.iter().enumerate() {
             let (s, n) = ((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize);
             let len = shards[s].contents[n].len;
-            let at = offsets[s][n];
+            let oi = content_base[s] + n;
+            let at = offsets[oi];
             if at != u64::MAX {
                 match entries.last_mut() {
                     Some(last) if tile_id == last.tile_id + 1 && last.offset == at => {
@@ -475,17 +494,23 @@ impl Layout {
                     _ => entries.push(EntryV3::new(tile_id, at, len, 1)),
                 }
             } else {
-                offsets[s][n] = offset;
+                offsets[oi] = offset;
                 entries.push(EntryV3::new(tile_id, offset, len, 1));
                 order.push((s as u32, n as u32));
                 offset += len as u64;
             }
+            if k % (1 << 16) == 0 {
+                crate::buf::relieve();
+            }
         }
+        let addressed_tiles = tiles.len() as u64;
+        drop(tiles);
+        drop(offsets);
 
         Ok(Layout {
             entries,
             order,
-            addressed_tiles: tiles.len() as u64,
+            addressed_tiles,
             tile_data_bytes: offset,
         })
     }

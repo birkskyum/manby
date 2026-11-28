@@ -13,7 +13,9 @@ manby keeps its features in memory, which is much of why it is fast, and its pea
 manby --memory-budget=1G -zg --drop-densest-as-needed -o points.pmtiles points40m.geojsonl
 ```
 
-Past the budget, the features and the tile data live in an unlinked temporary file in the `-t` directory, mapped into memory and laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. Under a budget, the tiles being made take most of what is resident, so the biggest tiles run together only as far as three quarters of the budget allows.
+Past the budget, the features, tile metadata, and tile data live in unlinked temporary files in the `-t` directory, mapped into memory and laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. Under a budget, the tiles being made take most of what is resident, so the biggest tiles run together only as far as half of the budget allows.
+
+`--memory-budget` is a soft target for the process's memory rather than a hard OS limit: active in-flight tile working sets, small hash tables, and the operating system's page cache for temporary files can sit above it. Set it with some headroom below your machine's free memory (or container limit).
 
 Inputs several times larger than a 1 GB budget, once each, against tippecanoe 2.82.0.
 

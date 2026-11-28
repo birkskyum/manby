@@ -17,7 +17,7 @@ manby makes the same tiles on macOS, Linux and Windows, the tiles of tippecanoe'
 
 ## Progress
 
-manby shows tippecanoe's progress line, `  42.3%  12/2048/1361`, or with `-u` its `{"progress":42.3}` lines, and `-q`, `-Q` and `-U` work as in tippecanoe. tippecanoe counts the features each zoom level has read, and manby counts the tiles made at the first zoom level not yet finished, so the percentages rise at a different pace. The tile named is the last one made at that zoom level. While reading, manby shows no count of the features read.
+manby shows tippecanoe's progress line, `  42.3%  12/2048/1361`, or with `-u` its `{"progress":42.3}` lines, and `-q`, `-Q` and `-U` work as in tippecanoe. tippecanoe counts the features each zoom level has read, and manby counts the tiles made at the first zoom level not yet finished, so the percentages rise at a different pace. The tile named is the last one made at that zoom level. For larger inputs and tilesets, manby also shows status lines while reading, ordering features, writing large zoom levels, and assembling PMTiles archives.
 
 ## A FlatGeobuf file's CRS
 

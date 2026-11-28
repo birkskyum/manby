@@ -19,6 +19,7 @@ use tippecanoe::tile::manage_gap;
 use crate::Error;
 use crate::options::Options;
 use crate::store::{Feature, FeatureStore};
+use crate::tiler::progress::PhaseProgress;
 
 /// Zoom levels and other choices that depend on the whole input, such as the
 /// results of `-zg` and `-Bg`.
@@ -243,9 +244,21 @@ fn order1(store: &mut FeatureStore, o: &Options, out: &mut Out) -> crate::Result
         iy = y;
     }
 
+    let phase = PhaseProgress::from_options(o);
+    let large = store.features.len() >= 100_000;
+    if large {
+        phase.message("Sorting features...");
+    }
     store.sort_features();
+    if large {
+        phase.message("Laying out geometry...");
+    }
     store.lay_out_in_order(o.memory_budget() / 4);
+    if large {
+        phase.message("Laying out attributes...");
+    }
     store.number_values_in_order(o.memory_budget() / 4);
+    phase.finish();
 
     let features = &store.features;
     let indices = features.len() as i64;

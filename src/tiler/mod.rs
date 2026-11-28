@@ -13,7 +13,7 @@ pub(crate) use engine::merge_tilestats;
 mod filter;
 mod geom;
 mod make;
-mod progress;
+pub(crate) mod progress;
 pub use progress::Progress;
 mod read;
 mod util;
@@ -314,13 +314,7 @@ impl TileOptions {
             fast: o.fast,
             as_needed_per_tile: o.as_needed_per_tile,
             zlib_tiles: o.zlib_tiles,
-            progress: if o.json_progress {
-                Progress::Json
-            } else if o.quiet || o.quiet_progress {
-                Progress::Off
-            } else {
-                Progress::Line
-            },
+            progress: Progress::from_options(o),
             progress_interval: o.progress_interval,
             timing: false,
             trace: false,

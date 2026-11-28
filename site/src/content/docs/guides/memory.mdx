@@ -7,7 +7,7 @@ import BarChart from '../../../components/BarChart.astro';
 import { charts } from '../../../data/benchmarks';
 
 
-manby keeps its features in memory, which is much of why it is fast, and its peak memory is still below tippecanoe's on every benchmark. For inputs larger than memory, `--memory-budget` bounds it. The default is half the physical memory, as tippecanoe sizes its sorting.
+manby keeps its features in memory, which is much of why it is fast, and its peak memory is still below tippecanoe's on every benchmark. For inputs larger than memory, `--memory-budget` bounds it. The default is half of the memory available at start (respecting Linux cgroup limits), capped at half of physical memory.
 
 ```sh
 manby --memory-budget=1G -zg --drop-densest-as-needed -o points.pmtiles points40m.geojsonl

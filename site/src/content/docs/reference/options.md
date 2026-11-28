@@ -9,7 +9,7 @@ manby takes [tippecanoe's options](https://github.com/felt/tippecanoe#readme), a
 
 | Option | What it does |
 | --- | --- |
-| `--memory-budget=SIZE` | Keeps memory near `SIZE`, such as `1G` or `500M`, with the rest in a temporary file. Half the physical memory unless given. See [Inputs larger than memory](../../guides/memory/). |
+| `--memory-budget=SIZE` | Keeps memory near `SIZE`, such as `4G`, `4GB` or `500MB`, with the rest in a temporary file. Half of the memory available at start (respecting Linux cgroup limits), capped at half of physical memory, unless given. See [Inputs larger than memory](../../guides/memory/). |
 | `--threads=N` | The number of threads, one for each CPU unless given. The tiles are the same with any number. |
 | `--shard=I/N` | Makes part `I` of `N` of the tileset, which `manby merge` puts together with the others. See [Builds split across machines](../../guides/shards/). |
 | `--shard-zoom=Z` | The zoom whose tiles the shards split, 6 unless given. |

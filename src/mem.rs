@@ -101,6 +101,220 @@ pub fn peak_resident() -> Option<u64> {
     }
 }
 
+/// Default `--memory-budget`: half of the memory available at start
+/// (respecting Linux cgroup limits), capped at half of physical memory,
+/// or a quarter of physical memory if availability cannot be read.
+pub fn default_memory_budget() -> u64 {
+    const FLOOR: u64 = 256 << 20;
+    let total = tippecanoe::platform::calc_memsize() as u64;
+    let (avail, limit) = available_memory(total);
+    let cap = limit / 2;
+    let raw = match avail {
+        Some(a) => (a / 2).min(cap),
+        None => limit / 4,
+    };
+    raw.max(FLOOR.min(cap)).max(1)
+}
+
+/// `(available, effective_total)` in bytes: memory available without swapping
+/// (if the platform reports it) and the effective memory limit (physical RAM,
+/// clamped by any Linux cgroup limit).
+fn available_memory(total: u64) -> (Option<u64>, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let host_avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| parse_meminfo_available(&s));
+        let (cg_avail, cg_limit) = linux_cgroup_memory(total);
+        let limit = match cg_limit {
+            Some(l) => total.min(l),
+            None => total,
+        };
+        let avail = match (host_avail, cg_avail) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a.min(limit)),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        (avail, limit)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        (macos_available_memory(), total)
+    }
+    #[cfg(windows)]
+    {
+        (windows_available_memory(), total)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        (None, total)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo_available(s: &str) -> Option<u64> {
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_stat_field(s: &str, name: &str) -> Option<u64> {
+    for line in s.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some(name) {
+            return parts.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_v2_path(s: &str) -> Option<&str> {
+    for line in s.lines() {
+        if let Some(path) = line.strip_prefix("0::") {
+            return Some(path.trim());
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_v1_memory_path(s: &str) -> Option<&str> {
+    for line in s.lines() {
+        let mut parts = line.splitn(3, ':');
+        let _id = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?;
+        if controllers.split(',').any(|c| c == "memory") {
+            return Some(path.trim());
+        }
+    }
+    None
+}
+
+/// Effective `(available, limit)` imposed by Linux cgroups, walking ancestor
+/// directories so nested systemd slices and container namespaces both work.
+#[cfg(target_os = "linux")]
+fn linux_cgroup_memory(total: u64) -> (Option<u64>, Option<u64>) {
+    let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return (None, None);
+    };
+    let mut min_limit: Option<u64> = None;
+    let mut min_avail: Option<u64> = None;
+
+    if let Some(rel) = parse_cgroup_v2_path(&cgroup) {
+        let root = Path::new("/sys/fs/cgroup");
+        let mut dir = root.join(rel.trim_start_matches('/'));
+        loop {
+            if let Ok(max_s) = std::fs::read_to_string(dir.join("memory.max"))
+                && let Ok(limit) = max_s.trim().parse::<u64>()
+                && limit > 0
+                && limit < total
+            {
+                min_limit = Some(min_limit.map_or(limit, |m| m.min(limit)));
+                if let Ok(cur_s) = std::fs::read_to_string(dir.join("memory.current"))
+                    && let Ok(cur) = cur_s.trim().parse::<u64>()
+                {
+                    let reclaimable = std::fs::read_to_string(dir.join("memory.stat"))
+                        .ok()
+                        .and_then(|st| parse_cgroup_stat_field(&st, "inactive_file"))
+                        .unwrap_or(0);
+                    let used = cur.saturating_sub(reclaimable);
+                    let avail = limit.saturating_sub(used);
+                    min_avail = Some(min_avail.map_or(avail, |m| m.min(avail)));
+                }
+            }
+            if dir == root || !dir.pop() {
+                break;
+            }
+        }
+        return (min_avail, min_limit);
+    }
+
+    if let Some(rel) = parse_cgroup_v1_memory_path(&cgroup) {
+        let root = Path::new("/sys/fs/cgroup/memory");
+        let mut dir = root.join(rel.trim_start_matches('/'));
+        loop {
+            if let Ok(max_s) = std::fs::read_to_string(dir.join("memory.limit_in_bytes"))
+                && let Ok(limit) = max_s.trim().parse::<u64>()
+                && limit > 0
+                && limit < total
+            {
+                min_limit = Some(min_limit.map_or(limit, |m| m.min(limit)));
+                if let Ok(cur_s) = std::fs::read_to_string(dir.join("memory.usage_in_bytes"))
+                    && let Ok(cur) = cur_s.trim().parse::<u64>()
+                {
+                    let reclaimable = std::fs::read_to_string(dir.join("memory.stat"))
+                        .ok()
+                        .and_then(|st| parse_cgroup_stat_field(&st, "total_inactive_file"))
+                        .unwrap_or(0);
+                    let used = cur.saturating_sub(reclaimable);
+                    let avail = limit.saturating_sub(used);
+                    min_avail = Some(min_avail.map_or(avail, |m| m.min(avail)));
+                }
+            }
+            if dir == root || !dir.pop() {
+                break;
+            }
+        }
+    }
+
+    (min_avail, min_limit)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_available_memory() -> Option<u64> {
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+        static mach_task_self_: libc::mach_port_t;
+    }
+    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: mach_host_self returns a host port; host_statistics64 fills vm
+    // up to count integers; mach_port_deallocate releases the port.
+    let kr = unsafe {
+        let host = mach_host_self();
+        let kr = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            &mut vm as *mut libc::vm_statistics64 as libc::host_info64_t,
+            &mut count,
+        );
+        mach_port_deallocate(mach_task_self_, host);
+        kr
+    };
+    if kr != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page <= 0 {
+        return None;
+    }
+    let pages = u64::from(vm.free_count).saturating_add(u64::from(vm.inactive_count));
+    Some(pages.saturating_mul(page as u64))
+}
+
+#[cfg(windows)]
+fn windows_available_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain data with dwLength set as required.
+    let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: ms is a valid MEMORYSTATUSEX with dwLength set.
+    (unsafe { GlobalMemoryStatusEx(&mut ms) } != 0).then_some(ms.ullAvailPhys)
+}
+
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -519,4 +733,48 @@ pub fn create_unlinked(dir: &Path, what: &str) -> std::result::Result<File, Stri
         }
     }
     Err(format!("{}: cannot create a temporary file", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_meminfo_and_cgroup() {
+        let meminfo = "MemTotal:       16384000 kB\nMemFree:         2000000 kB\nMemAvailable:    9123456 kB\n";
+        assert_eq!(parse_meminfo_available(meminfo), Some(9123456 * 1024));
+        assert_eq!(parse_meminfo_available("MemTotal: 100 kB\n"), None);
+
+        assert_eq!(
+            parse_cgroup_v2_path("0::/user.slice/foo\n"),
+            Some("/user.slice/foo")
+        );
+        assert_eq!(parse_cgroup_v2_path("0::/\n"), Some("/"));
+        assert_eq!(parse_cgroup_v2_path("2:memory:/docker/abc\n"), None);
+
+        assert_eq!(
+            parse_cgroup_v1_memory_path("1:cpu:/a\n2:memory:/docker/abc\n"),
+            Some("/docker/abc")
+        );
+        assert_eq!(
+            parse_cgroup_v1_memory_path("2:cpu,memory:/kubepods/p1\n"),
+            Some("/kubepods/p1")
+        );
+        assert_eq!(
+            parse_cgroup_stat_field("anon 100\nfile 500\ninactive_file 400\n", "inactive_file"),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn default_budget_is_bounded() {
+        let total = tippecanoe::platform::calc_memsize() as u64;
+        let (avail, limit) = available_memory(total);
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(avail.is_some());
+        }
+        let budget = default_memory_budget();
+        assert!(budget > 0);
+        assert!(budget <= limit / 2);
+    }
 }

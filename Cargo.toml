@@ -65,7 +65,7 @@ tikv-jemallocator = { version = "0.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 libz-sys = "1.1"

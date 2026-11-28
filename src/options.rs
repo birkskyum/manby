@@ -96,8 +96,8 @@ pub struct Options {
     /// Worker threads; 0 means one per available CPU, as tippecanoe chooses.
     pub threads: usize,
     /// `--memory-budget`: the bytes of memory to stay near; what does not
-    /// fit goes to temporary files. None means half the physical memory, as
-    /// tippecanoe sizes its sorting.
+    /// fit goes to temporary files. None means half of the memory available at
+    /// start (respecting Linux cgroup limits), capped at half of physical memory.
     pub memory_budget: Option<u64>,
     /// Make different tiles from tippecanoe's where that is faster. See DESIGN.md.
     pub fast: bool,
@@ -434,18 +434,32 @@ impl Default for Options {
     }
 }
 
-/// A size in bytes, with an optional K, M, G or T for powers of 1024.
+/// A size in bytes, with an optional K/M/G/T (or KB/MB/GB/TB, KiB/MiB/GiB/TiB)
+/// suffix for powers of 1024, or B for bytes.
 fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim();
-    let (num, shift) = match s.char_indices().last()? {
-        (i, 'k' | 'K') => (&s[..i], 10),
-        (i, 'm' | 'M') => (&s[..i], 20),
-        (i, 'g' | 'G') => (&s[..i], 30),
-        (i, 't' | 'T') => (&s[..i], 40),
-        _ => (s, 0),
+    if s.is_empty() {
+        return None;
+    }
+    let unit_start = s
+        .rfind(|c: char| !c.is_ascii_alphabetic())
+        .map_or(0, |i| i + s[i..].chars().next().unwrap().len_utf8());
+    let num = s[..unit_start].trim_end();
+    let unit = &s[unit_start..];
+    let shift = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" => 0,
+        "K" | "KB" | "KI" | "KIB" => 10,
+        "M" | "MB" | "MI" | "MIB" => 20,
+        "G" | "GB" | "GI" | "GIB" => 30,
+        "T" | "TB" | "TI" | "TIB" => 40,
+        _ => return None,
     };
     let n: f64 = num.parse().ok()?;
-    (n.is_finite() && n >= 0.0).then(|| (n * (1u64 << shift) as f64) as u64)
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    let bytes = n * (1u64 << shift) as f64;
+    (bytes.is_finite() && bytes <= u64::MAX as f64).then_some(bytes as u64)
 }
 
 impl Options {
@@ -572,7 +586,7 @@ impl Options {
 
     pub fn memory_budget(&self) -> u64 {
         self.memory_budget
-            .unwrap_or_else(|| tippecanoe::platform::calc_memsize() as u64 / 2)
+            .unwrap_or_else(crate::mem::default_memory_budget)
     }
 
     /// The sources in tippecanoe's order: the `-L` sources, then the input
@@ -1749,7 +1763,7 @@ pub fn parse_args(argv: &[String]) -> crate::Result<Options> {
                         Some(n) if n > 0 => o.memory_budget = Some(n),
                         _ => {
                             return err_args(format!(
-                                "{}: --memory-budget must be a size such as 4G or 500M, not {}",
+                                "{}: --memory-budget must be a size such as 4G, 4GB or 500M, not {}",
                                 argv0, arg
                             ));
                         }
@@ -2306,5 +2320,55 @@ mod tests {
         assert_eq!(o.sources[0].description, "d");
         let s = o.all_sources();
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn memory_budget_sizes() {
+        for (input, expected) in [
+            ("1024", 1024),
+            ("1024B", 1024),
+            ("512k", 512 << 10),
+            ("512KB", 512 << 10),
+            ("512KiB", 512 << 10),
+            ("500M", 500 << 20),
+            ("500MB", 500 << 20),
+            ("500mb", 500 << 20),
+            ("500MiB", 500 << 20),
+            ("3G", 3 << 30),
+            ("3GB", 3 << 30),
+            ("3gb", 3 << 30),
+            ("3GiB", 3 << 30),
+            ("1.5GB", (1.5 * (1u64 << 30) as f64) as u64),
+            ("1TB", 1 << 40),
+        ] {
+            let arg = format!("--memory-budget={}", input);
+            let o = parse_args(&[
+                "tippecanoe".to_string(),
+                "-o".to_string(),
+                "x.pmtiles".to_string(),
+                arg,
+                "in.json".to_string(),
+            ])
+            .unwrap();
+            assert_eq!(o.memory_budget, Some(expected), "input: {}", input);
+        }
+
+        for bad in [
+            "0", "0G", "-1G", "GB", "B", "3iB", "3BB", "3XB", "NaN", "inf",
+        ] {
+            let arg = format!("--memory-budget={}", bad);
+            assert!(
+                parse_args(&[
+                    "tippecanoe".to_string(),
+                    "-o".to_string(),
+                    "x.pmtiles".to_string(),
+                    arg,
+                    "in.json".to_string(),
+                ])
+                .is_err(),
+                "expected error for {}",
+                bad
+            );
+        }
     }
 }

@@ -1,5 +1,22 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.14](https://github.com/birkskyum/manby/compare/v0.2.13...v0.2.14) - 2026-11-29
+
+### Added
+
+- *(join)* Support MLT tilesets and remove unfinished PMTiles on failure ([#125](https://github.com/birkskyum/manby/pull/125))
+
+### Fixed
+
+- *(tiler,ingest)* Fix low-zoom retry loop and stream/parallelize large FeatureCollections ([#124](https://github.com/birkskyum/manby/pull/124))
+- *(geometry)* Match x86-64 center_of_mass_mp conversion for sliver polygons ([#123](https://github.com/birkskyum/manby/pull/123))
+
+### Faster or smaller
+
+- *(fast)* Probe oversized tiles before full encode and sample surviving features on retries ([#117](https://github.com/birkskyum/manby/pull/117))
+- *(ingest)* Decode GeoParquet row groups in parallel in order and bound list-heavy batch sizes ([#116](https://github.com/birkskyum/manby/pull/116))
+- *(tiler)* Reuse MVT encode buffers, memoize repeated gzip tiles, and extend simple-ring shortcut ([#115](https://github.com/birkskyum/manby/pull/115))
+
 ## [0.2.13](https://github.com/birkskyum/manby/compare/v0.2.12...v0.2.13) - 2026-11-28
 
 ### Added

@@ -170,7 +170,8 @@ impl Shard {
 
 pub struct PmtilesSink {
     path: PathBuf,
-    file: File,
+    file: Option<File>,
+    finished: bool,
     tile_compression: bool,
     tile_format: crate::mlt::TileFormat,
     tmpdir: PathBuf,
@@ -182,6 +183,16 @@ pub struct PmtilesSink {
     failed: AtomicBool,
     progress: Progress,
     progress_interval: f64,
+}
+
+impl Drop for PmtilesSink {
+    fn drop(&mut self) {
+        // Close the handle before removing so Windows lets the unlink succeed.
+        self.file.take();
+        if !self.finished {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl PmtilesSink {
@@ -211,7 +222,8 @@ impl PmtilesSink {
 
         Ok(PmtilesSink {
             path: PathBuf::from(path),
-            file,
+            file: Some(file),
+            finished: false,
             tile_compression: settings.tile_compression,
             tile_format: settings.tile_format,
             tmpdir: settings.tmpdir.clone(),
@@ -395,13 +407,16 @@ impl TileSink for PmtilesSink {
         let write_error = |e: std::io::Error| {
             Error::new(EXIT_WRITE, io_message(&this.path.to_string_lossy(), &e))
         };
+        let file = this
+            .file
+            .as_ref()
+            .expect("PMTiles output file stays open until drop");
         let head = [&archive.header[..], &archive.root, &archive.json].concat();
         let leaves_off = head.len() as u64;
         let data_off = leaves_off + archive.leaves.len() as u64;
-        this.file.write_all_at(&head, 0).map_err(write_error)?;
+        file.write_all_at(&head, 0).map_err(write_error)?;
         if !archive.leaves.is_empty() {
-            this.file
-                .write_all_at(&archive.leaves, leaves_off)
+            file.write_all_at(&archive.leaves, leaves_off)
                 .map_err(write_error)?;
         }
         drop(archive);
@@ -429,15 +444,15 @@ impl TileSink for PmtilesSink {
                         let shard = &shards[s as usize];
                         shard.data_into(&shard.contents[n as usize], spill, &mut buf)?;
                     }
-                    this.file.write_all_at(&buf, at)?;
+                    file.write_all_at(&buf, at)?;
                     #[cfg(target_os = "linux")]
                     {
-                        // SAFETY: `this.file` is an open file descriptor and
+                        // SAFETY: `file` is an open file descriptor and
                         // `SYNC_FILE_RANGE_WRITE` only starts async writeback
                         // without blocking or mutating process memory.
                         unsafe {
                             libc::sync_file_range(
-                                this.file.as_raw_fd(),
+                                file.as_raw_fd(),
                                 at as libc::off64_t,
                                 buf.len() as libc::off64_t,
                                 libc::SYNC_FILE_RANGE_WRITE,
@@ -467,6 +482,7 @@ impl TileSink for PmtilesSink {
         let gathered = gather();
         phase.finish();
         gathered.map_err(write_error)?;
+        this.finished = true;
         Ok(())
     }
 }

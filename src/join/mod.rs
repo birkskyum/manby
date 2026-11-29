@@ -24,23 +24,25 @@ pub mod tile;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use tippecanoe::errors::{EXIT_CSV, EXIT_EXISTS};
+use tippecanoe::errors::{EXIT_ARGS, EXIT_CSV, EXIT_EXISTS, EXIT_MVT};
 use tippecanoe::jsonpull::{JsonPull, JsonRef, JsonType};
 use tippecanoe::mbtiles::{LayermapEntry, make_metadata, merge_layermaps};
 use tippecanoe::tile::Strategy;
 
 pub use key::TieBreak;
 
+use crate::mlt::{MltProfile, MltSettings, TileFormat};
 use crate::options::Output;
 use crate::sink::{self, SinkSettings};
 use crate::{Error, Result};
 use merge::{Group, Queue, Reader, Settings};
 use source::Source;
 use stats::{Accum, std_max, std_min};
-use tile::{Rules, Scratch};
+use tile::{Decoded, Rules, Scratch};
 
 /// tile-join's limit on the compressed size of a tile, which `-pk` lifts.
 pub const MAX_TILE_BYTES: usize = 500_000;
@@ -123,6 +125,13 @@ pub struct JoinOptions {
     /// tile-join does. Otherwise tiles that fit whatever zlib does are
     /// compressed with libdeflate.
     pub zlib_tiles: bool,
+    /// `--tile-format`: `mvt` or `mlt`. `None` matches the input tilesets'
+    /// format when they all agree (and errors if MVT and MLT inputs are mixed).
+    pub tile_format: Option<TileFormat>,
+    /// `--mlt-profile`: `web`, `native`, `min-size` or `fast`, used when
+    /// encoding MLT output tiles. `None` keeps existing MLT tiles verbatim
+    /// where possible and otherwise encodes with [`MltProfile::default`].
+    pub mlt_profile: Option<MltProfile>,
     /// How input tiles at the same z/x/y are ordered (see `key.rs`).
     pub tie_break: TieBreak,
     /// `argv[0]`, for messages.
@@ -169,6 +178,8 @@ impl Default for JoinOptions {
             unidecode_data: Vec::new(),
             threads: 0,
             zlib_tiles: false,
+            tile_format: None,
+            mlt_profile: None,
             tie_break: TieBreak::default(),
             program: "tile-join".to_string(),
             commandline: String::new(),
@@ -226,28 +237,65 @@ fn set_tippecanoe_globals(o: &JoinOptions) {
     g::MAX_TILESTATS_VALUES.store(o.max_tilestats_values, Relaxed);
 }
 
+/// Checks whether a PMTiles output already exists when `--force` is not set.
+fn check_existing_pmtiles(o: &JoinOptions) -> Result<()> {
+    if let Output::Pmtiles(path) = &o.output
+        && !o.force
+        && std::fs::metadata(path).is_ok()
+    {
+        return Err(Error::new(
+            EXIT_EXISTS,
+            format!(
+                "{0}: Tileset \"{1}\" already exists. You can use --force if you want to delete the old tileset.\n{0}: {1}: file exists",
+                o.program, path
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Decides the output tile format from `--tile-format` and the opened inputs,
+/// and checks that MLT support is compiled in whenever MLT is read or written.
+fn resolve_tile_format(o: &JoinOptions, sources: &[Source]) -> Result<TileFormat> {
+    let has_mlt = sources.iter().any(|s| s.tile_format == TileFormat::Mlt);
+    let has_mvt = sources.iter().any(|s| s.tile_format == TileFormat::Mvt);
+    let output_format = match o.tile_format {
+        Some(f) => f,
+        None if has_mlt && has_mvt => {
+            return Err(Error::new(
+                EXIT_ARGS,
+                format!(
+                    "{}: inputs mix MVT and MLT tilesets; specify --tile-format=mvt or --tile-format=mlt",
+                    o.program
+                ),
+            ));
+        }
+        None if has_mlt => TileFormat::Mlt,
+        None => TileFormat::Mvt,
+    };
+    if (has_mlt || output_format == TileFormat::Mlt) && !crate::mlt::AVAILABLE {
+        return Err(Error::new(
+            EXIT_ARGS,
+            format!("{}: {}", o.program, crate::mlt::NOT_BUILT),
+        ));
+    }
+    Ok(output_format)
+}
+
 /// Opens the output as tile-join does, with its messages.
-fn open_output(o: &JoinOptions) -> Result<Box<dyn sink::TileSink>> {
-    let program = &o.program;
+fn open_output(o: &JoinOptions, tile_format: TileFormat) -> Result<Box<dyn sink::TileSink>> {
+    check_existing_pmtiles(o)?;
     let settings = SinkSettings {
         force: o.force,
         allow_existing: false,
         tile_compression: !o.no_tile_compression,
         tmpdir: std::env::temp_dir(),
         memory_budget: 16 << 20,
-        program: program.clone(),
+        tile_format,
+        program: o.program.clone(),
         ..Default::default()
     };
-    match &o.output {
-        Output::Pmtiles(path) if !o.force && std::fs::metadata(path).is_ok() => Err(Error::new(
-            EXIT_EXISTS,
-            format!(
-                "{0}: Tileset \"{1}\" already exists. You can use --force if you want to delete the old tileset.\n{0}: {1}: file exists",
-                program, path
-            ),
-        )),
-        out => sink::open(out, &settings),
-    }
+    sink::open(&o.output, &settings)
 }
 
 fn join_in_pool(o: &JoinOptions, threads: usize) -> Result<JoinSummary> {
@@ -258,24 +306,25 @@ fn join_in_pool(o: &JoinOptions, threads: usize) -> Result<JoinSummary> {
         tie_break: o.tie_break,
     };
 
-    // tile-join opens the -r inputs while it reads its options, and the
-    // others once the output is open.
+    // Check existing PMTiles output before opening positional inputs (as
+    // tile-join does), then open inputs so we know their tile format and can
+    // fail before creating any output file on mixed formats or missing MLT.
     let open = |names: &[String]| -> Result<Vec<Source>> {
         names
             .iter()
             .map(|name| Source::open(name, o.minzoom, o.maxzoom))
             .collect()
     };
-    let (sources, sink) = match &o.read_from {
-        Some(list) => {
-            let sources = open(list)?;
-            (sources, open_output(o)?)
-        }
+    let input_names: &[String] = match &o.read_from {
+        Some(list) => list,
         None => {
-            let sink = open_output(o)?;
-            (open(&o.inputs)?, sink)
+            check_existing_pmtiles(o)?;
+            &o.inputs
         }
     };
+    let sources = open(input_names)?;
+    let output_format = resolve_tile_format(o, &sources)?;
+    let sink = open_output(o, output_format)?;
 
     let mut queue = Queue::new();
     for (i, s) in sources.iter().enumerate() {
@@ -328,23 +377,32 @@ fn join_in_pool(o: &JoinOptions, threads: usize) -> Result<JoinSummary> {
                     break;
                 }
                 let g = &groups[order[k].1 as usize];
-                let done = make_tile(g, &sources, &maps, &rules, o, &mut acc, &mut scratch)
-                    .and_then(|tile| match tile {
-                        Made::Tile(data) => {
-                            sink.write_tile(g.z as u8, g.x as u32, g.y as u32, &data)?;
-                            written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            Ok(())
-                        }
-                        Made::TooBig(n) => {
-                            eprintln!(
-                                "Tile {}/{}/{} size is {}, >{}. Skipping this tile.",
-                                g.z, g.x, g.y, n, MAX_TILE_BYTES
-                            );
-                            skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            Ok(())
-                        }
-                        Made::Nothing => Ok(()),
-                    });
+                let done = make_tile(
+                    g,
+                    &sources,
+                    &maps,
+                    &rules,
+                    output_format,
+                    o,
+                    &mut acc,
+                    &mut scratch,
+                )
+                .and_then(|tile| match tile {
+                    Made::Tile(data) => {
+                        sink.write_tile(g.z as u8, g.x as u32, g.y as u32, &data)?;
+                        written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Made::TooBig(n) => {
+                        eprintln!(
+                            "Tile {}/{}/{} size is {}, >{}. Skipping this tile.",
+                            g.z, g.x, g.y, n, MAX_TILE_BYTES
+                        );
+                        skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Made::Nothing => Ok(()),
+                });
                 if let Err(e) = done {
                     let mut f = failure.lock().unwrap_or_else(|p| p.into_inner());
                     f.get_or_insert(e);
@@ -534,19 +592,78 @@ enum Made {
     Nothing,
 }
 
+/// Whether every layer in `tiles` is non-empty and no two layers share a name.
+fn layers_disjoint_and_nonempty(tiles: &[Decoded<'_>]) -> bool {
+    let mut names: Vec<&str> = Vec::new();
+    for tile in tiles {
+        for layer in &tile.layers {
+            if layer.features.is_empty() || names.contains(&layer.name.as_ref()) {
+                return false;
+            }
+            names.push(layer.name.as_ref());
+        }
+    }
+    true
+}
+
+/// Applies compression and the tile size limit to an encoded output tile,
+/// reusing `passthrough_compressed` verbatim when it is already a matching
+/// zlib/libdeflate gzip stream of `raw`.
+fn finish_tile_bytes(
+    raw: Cow<'_, [u8]>,
+    passthrough_compressed: Option<&[u8]>,
+    o: &JoinOptions,
+) -> Made {
+    if let Some(orig) = passthrough_compressed
+        && !o.no_tile_compression
+        && !o.zlib_tiles
+        && (o.no_tile_size_limit || crate::compress::zlib_bound(raw.len()) <= MAX_TILE_BYTES)
+        && is_gzip_of(orig, &raw)
+    {
+        // The tile is the input tile, which is kept whatever zlib would
+        // make of it, so the input's own compression of it will do.
+        return Made::Tile(orig.to_vec());
+    }
+    let (tile, keep) = if o.no_tile_compression {
+        let n = raw.len();
+        (
+            raw.into_owned(),
+            o.no_tile_size_limit || n <= MAX_TILE_BYTES,
+        )
+    } else if !o.zlib_tiles
+        && (o.no_tile_size_limit || crate::compress::zlib_bound(raw.len()) <= MAX_TILE_BYTES)
+    {
+        // kept whatever zlib would make of it, so libdeflate's is as good
+        (crate::compress::gzip(&raw, true), true)
+    } else {
+        let z = crate::compress::gzip(&raw, false);
+        let keep = o.no_tile_size_limit || z.len() <= MAX_TILE_BYTES;
+        (z, keep)
+    };
+    if keep {
+        Made::Tile(tile)
+    } else {
+        Made::TooBig(tile.len())
+    }
+}
+
 /// The output tile of a group: tile-join's `join_worker` for one tile.
+#[allow(clippy::too_many_arguments)]
 fn make_tile(
     g: &Group,
     sources: &[Source],
     maps: &[Option<memmap2::Mmap>],
     rules: &Rules,
+    output_format: TileFormat,
     o: &JoinOptions,
     acc: &mut Accum,
     scratch: &mut Scratch,
 ) -> Result<Made> {
     let mut data = Vec::with_capacity(g.members.len());
+    let mut formats = Vec::with_capacity(g.members.len());
     for (i, t) in &g.members {
         data.push(sources[*i].data_in(t, maps[*i].as_ref())?);
+        formats.push(sources[*i].tile_format_of(t));
     }
     let inputs: Vec<&[u8]> = data.iter().map(|d| &d[..]).collect();
     let mut buffers = std::mem::take(&mut scratch.buffers);
@@ -556,40 +673,59 @@ fn make_tile(
     let mut decompressor = scratch.decompressor.take().unwrap_or_default();
     let (z, x, y) = (g.z as i32, g.x as u32, g.y as u32);
     let result = (|| {
-        let decoded = tile::decode_all(&inputs, &mut buffers, &mut decompressor, z, x, y)?;
+        let raw = tile::decompress_all(&inputs, &mut buffers, &mut decompressor)?;
+        let decoded = tile::decode_raw(&raw, &formats, z, x, y)?;
+
+        // An MLT tile is a concatenation of self-contained layers. When every
+        // input at this z/x/y is MLT, layers are disjoint and non-empty, no
+        // transformation rules apply, and no explicit --mlt-profile was asked
+        // for, keep the MLT layer bytes verbatim (reusing single-input gzip or
+        // concatenating disjoint MLT layers) after collecting stats and bounds.
+        if output_format == TileFormat::Mlt
+            && o.mlt_profile.is_none()
+            && rules.is_passthrough()
+            && formats.iter().all(|&f| f == TileFormat::Mlt)
+            && layers_disjoint_and_nonempty(&decoded)
+        {
+            if !tile::collect_stats_and_bounds(&decoded, z, x, y, acc)? {
+                return Ok(Made::Nothing);
+            }
+            if raw.len() == 1 {
+                return Ok(finish_tile_bytes(Cow::Borrowed(raw[0]), Some(inputs[0]), o));
+            }
+            let total: usize = raw.iter().map(|r| r.len()).sum();
+            let mut combined = Vec::with_capacity(total);
+            for r in &raw {
+                combined.extend_from_slice(r);
+            }
+            return Ok(finish_tile_bytes(Cow::Owned(combined), None, o));
+        }
+
         let mut pbf = Vec::new();
         let anything = tile::join_tile(&decoded, z, x, y, rules, acc, scratch, &mut pbf)?;
         if !anything {
             return Ok(Made::Nothing);
         }
-        if inputs.len() == 1
-            && !o.no_tile_compression
-            && !o.zlib_tiles
-            && (o.no_tile_size_limit || crate::compress::zlib_bound(pbf.len()) <= MAX_TILE_BYTES)
-            && is_gzip_of(inputs[0], &pbf)
-        {
-            // The tile is the input tile, which is kept whatever zlib would
-            // make of it, so the input's own compression of it will do.
-            return Ok(Made::Tile(inputs[0].to_vec()));
+        match output_format {
+            TileFormat::Mvt => {
+                let passthrough =
+                    (inputs.len() == 1 && formats[0] == TileFormat::Mvt).then_some(inputs[0]);
+                Ok(finish_tile_bytes(Cow::Owned(pbf), passthrough, o))
+            }
+            TileFormat::Mlt => {
+                let mlt_settings = MltSettings {
+                    profile: o.mlt_profile.unwrap_or_default(),
+                    gzipped: !o.no_tile_compression,
+                };
+                let encoded = crate::mlt::encode_tile(&pbf, &mlt_settings).map_err(|e| {
+                    Error::new(
+                        EXIT_MVT,
+                        format!("MLT encoding error in tile {}/{}/{}: {}", z, x, y, e),
+                    )
+                })?;
+                Ok(finish_tile_bytes(Cow::Owned(encoded), None, o))
+            }
         }
-        let (tile, keep) = if o.no_tile_compression {
-            let n = pbf.len();
-            (pbf, o.no_tile_size_limit || n <= MAX_TILE_BYTES)
-        } else if !o.zlib_tiles
-            && (o.no_tile_size_limit || crate::compress::zlib_bound(pbf.len()) <= MAX_TILE_BYTES)
-        {
-            // kept whatever zlib would make of it, so libdeflate's is as good
-            (crate::compress::gzip(&pbf, true), true)
-        } else {
-            let z = crate::compress::gzip(&pbf, false);
-            let keep = o.no_tile_size_limit || z.len() <= MAX_TILE_BYTES;
-            (z, keep)
-        };
-        Ok(if keep {
-            Made::Tile(tile)
-        } else {
-            Made::TooBig(tile.len())
-        })
     })();
     scratch.buffers = buffers;
     scratch.decompressor = Some(decompressor);

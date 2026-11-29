@@ -343,6 +343,10 @@ fn pmtiles_errors() {
     assert!(sink.write_tile(1, 2, 0, b"c").is_err());
     let e = sink.finish(&make_metadata(1)).err().unwrap();
     assert_eq!(e.exit_code, tippecanoe::errors::EXIT_SQLITE);
+    assert!(
+        !path.exists(),
+        "failed PMTiles sink should not leave output file behind"
+    );
     let _ = fs::remove_file(&path);
 }
 

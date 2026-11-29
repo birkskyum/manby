@@ -26,6 +26,7 @@ use tippecanoe::text::{fnv1a, fnv1a_cstr, fnv1a_mem};
 
 use super::csv::{Field, Row};
 use super::stats::Accum;
+use crate::mlt::TileFormat;
 use crate::{Error, Result};
 
 /// A value as tippecanoe-rs decodes it: the type of the last value field of
@@ -323,6 +324,228 @@ impl<'a> Decoded<'a> {
         }
         Ok(t)
     }
+
+    /// Decodes an uncompressed tile according to `format`.
+    pub fn decode_format(
+        src: &'a [u8],
+        format: TileFormat,
+    ) -> std::result::Result<Decoded<'a>, String> {
+        match format {
+            TileFormat::Mvt => Decoded::decode(src).map_err(|e| format!("{:?}", e)),
+            TileFormat::Mlt => Decoded::decode_mlt(src),
+        }
+    }
+
+    /// Decodes an uncompressed MapLibre Tile (MLT) into the same representation
+    /// used for MVT tiles so joining, filtering, CSV joins and overzooming work
+    /// identically on both formats.
+    pub fn decode_mlt(src: &[u8]) -> std::result::Result<Decoded<'static>, String> {
+        #[cfg(feature = "mlt")]
+        {
+            decode_mlt_impl(src)
+        }
+        #[cfg(not(feature = "mlt"))]
+        {
+            let _ = src;
+            Err(crate::mlt::NOT_BUILT.to_string())
+        }
+    }
+}
+
+#[cfg(feature = "mlt")]
+fn decode_mlt_impl(src: &[u8]) -> std::result::Result<Decoded<'static>, String> {
+    use mlt_core::PropValue;
+    use mlt_core::geo_types::{Coord, Geometry, Polygon};
+
+    fn ring_signed_area(c: &[Coord<i32>]) -> i64 {
+        let cross = |a: Coord<i32>, b: Coord<i32>| {
+            i64::from(a.x) * i64::from(b.y) - i64::from(a.y) * i64::from(b.x)
+        };
+        let Some((&first, rest)) = c.split_first() else {
+            return 0;
+        };
+        let mut prev = first;
+        let mut area = 0i64;
+        for &p in rest {
+            area += cross(prev, p);
+            prev = p;
+        }
+        area + cross(prev, first)
+    }
+
+    fn write_line(w: &mut CommandWriter<'_>, coords: &[Coord<i32>]) {
+        let Some((first, rest)) = coords.split_first() else {
+            return;
+        };
+        w.push(Point {
+            op: MVT_MOVETO,
+            x: i64::from(first.x),
+            y: i64::from(first.y),
+        });
+        for c in rest {
+            w.push(Point {
+                op: MVT_LINETO,
+                x: i64::from(c.x),
+                y: i64::from(c.y),
+            });
+        }
+    }
+
+    fn write_ring(w: &mut CommandWriter<'_>, coords: &[Coord<i32>], exterior: bool) {
+        let ring = if coords.len() > 1 && coords.first() == coords.last() {
+            &coords[..coords.len() - 1]
+        } else {
+            coords
+        };
+        let Some((&first, rest)) = ring.split_first() else {
+            return;
+        };
+        let area = ring_signed_area(ring);
+        // MVT screen space (y-down) winds exterior rings clockwise (positive
+        // signed area) and holes counter-clockwise (negative signed area).
+        let reverse = if exterior { area < 0 } else { area > 0 };
+        w.push(Point {
+            op: MVT_MOVETO,
+            x: i64::from(first.x),
+            y: i64::from(first.y),
+        });
+        if reverse {
+            for c in rest.iter().rev() {
+                w.push(Point {
+                    op: MVT_LINETO,
+                    x: i64::from(c.x),
+                    y: i64::from(c.y),
+                });
+            }
+        } else {
+            for c in rest {
+                w.push(Point {
+                    op: MVT_LINETO,
+                    x: i64::from(c.x),
+                    y: i64::from(c.y),
+                });
+            }
+        }
+        w.push(Point {
+            op: MVT_CLOSEPATH,
+            x: 0,
+            y: 0,
+        });
+    }
+
+    fn write_polygon(w: &mut CommandWriter<'_>, poly: &Polygon<i32>) {
+        write_ring(w, &poly.exterior().0, true);
+        for hole in poly.interiors() {
+            write_ring(w, &hole.0, false);
+        }
+    }
+
+    let mlt_layers = crate::mlt::decode_tile(src)?;
+    let mut t = Decoded::default();
+    for mlt_layer in mlt_layers {
+        let keys: Vec<Cow<'static, str>> = mlt_layer
+            .property_names()
+            .iter()
+            .map(|n| Cow::Owned(n.clone()))
+            .collect();
+        let mut layer = Layer {
+            name: Cow::Owned(mlt_layer.name().to_string()),
+            version: 2,
+            extent: i64::from(mlt_layer.extent().get()),
+            keys,
+            values: Vec::new(),
+            features: Vec::with_capacity(mlt_layer.features().len()),
+        };
+        for mf in mlt_layer.features() {
+            let tags_start = t.tags.len() as u32;
+            for (col, prop) in mf.properties().iter().enumerate() {
+                let val = match prop {
+                    PropValue::Bool(Some(b)) => Val::Bool(*b),
+                    PropValue::I8(Some(v)) => Val::Sint(i64::from(*v)),
+                    PropValue::U8(Some(v)) => Val::Uint(u64::from(*v)),
+                    PropValue::I32(Some(v)) => Val::Sint(i64::from(*v)),
+                    PropValue::U32(Some(v)) => Val::Uint(u64::from(*v)),
+                    PropValue::I64(Some(v)) => Val::Sint(*v),
+                    PropValue::U64(Some(v)) => Val::Uint(*v),
+                    PropValue::F32(Some(v)) => Val::Float(*v),
+                    PropValue::F64(Some(v)) => Val::Double(*v),
+                    PropValue::Str(Some(s)) => Val::Str(Cow::Owned(s.to_string())),
+                    PropValue::Bool(None)
+                    | PropValue::I8(None)
+                    | PropValue::U8(None)
+                    | PropValue::I32(None)
+                    | PropValue::U32(None)
+                    | PropValue::I64(None)
+                    | PropValue::U64(None)
+                    | PropValue::F32(None)
+                    | PropValue::F64(None)
+                    | PropValue::Str(None) => continue,
+                };
+                let vi = layer.values.len() as u32;
+                layer.values.push(val);
+                t.tags.push(col as u32);
+                t.tags.push(vi);
+            }
+            let tags_end = t.tags.len() as u32;
+
+            let geom_start = t.geoms.len() as u32;
+            let mut writer = CommandWriter::new(&mut t.geoms);
+            let type_ = match mf.geometry() {
+                Geometry::Point(p) => {
+                    writer.push(Point {
+                        op: MVT_MOVETO,
+                        x: i64::from(p.x()),
+                        y: i64::from(p.y()),
+                    });
+                    MVT_POINT
+                }
+                Geometry::MultiPoint(mp) => {
+                    for p in &mp.0 {
+                        writer.push(Point {
+                            op: MVT_MOVETO,
+                            x: i64::from(p.x()),
+                            y: i64::from(p.y()),
+                        });
+                    }
+                    MVT_POINT
+                }
+                Geometry::LineString(ls) => {
+                    write_line(&mut writer, &ls.0);
+                    MVT_LINESTRING
+                }
+                Geometry::MultiLineString(mls) => {
+                    for ls in &mls.0 {
+                        write_line(&mut writer, &ls.0);
+                    }
+                    MVT_LINESTRING
+                }
+                Geometry::Polygon(poly) => {
+                    write_polygon(&mut writer, poly);
+                    MVT_POLYGON
+                }
+                Geometry::MultiPolygon(mpoly) => {
+                    for poly in &mpoly.0 {
+                        write_polygon(&mut writer, poly);
+                    }
+                    MVT_POLYGON
+                }
+                _ => return Err("unsupported MLT geometry type".to_string()),
+            };
+            writer.finish().map_err(|e| e.message)?;
+            let geom_end = t.geoms.len() as u32;
+
+            let id = mf.id();
+            layer.features.push(Feature {
+                id: id.unwrap_or(0),
+                has_id: id.is_some(),
+                type_,
+                tags: tags_start..tags_end,
+                geom: geom_start..geom_end,
+            });
+        }
+        t.layers.push(layer);
+    }
+    Ok(t)
 }
 
 /// `is_compressed`: gzip or zlib, by the first two bytes.
@@ -529,6 +752,23 @@ impl Rules {
                 && !self.exclude.contains(key)
                 && !exclude_attributes.contains(key))
     }
+
+    /// Whether these rules leave every layer, feature, attribute and geometry
+    /// untouched (no CSV join, filter, layer selection/rename, or exclusions).
+    pub fn is_passthrough(&self) -> bool {
+        self.header.is_empty()
+            && self.mapping.is_empty()
+            && self.exclude.is_empty()
+            && self.include.is_empty()
+            && self.keep_layers.is_empty()
+            && self.remove_layers.is_empty()
+            && self.renames.is_empty()
+            && !self.ifmatched
+            && !self.exclude_all
+            && !self.exclude_all_tile_attributes
+            && !self.exclude_all_tile_geometries
+            && self.filter.is_none()
+    }
 }
 
 /// A value of a feature on its way to the output: from the tile, or from the
@@ -586,15 +826,67 @@ pub struct Scratch {
     encoded_tags: Vec<u32>,
 }
 
-fn decode_error(z: i32, x: u32, y: u32) -> Error {
-    Error::new(
-        EXIT_MVT,
-        format!("PBF decoding error in tile {}/{}/{}", z, x, y),
-    )
+fn decode_error(format: TileFormat, z: i32, x: u32, y: u32, detail: &str) -> Error {
+    match format {
+        TileFormat::Mvt => Error::new(
+            EXIT_MVT,
+            format!("PBF decoding error in tile {}/{}/{}", z, x, y),
+        ),
+        TileFormat::Mlt => Error::new(
+            EXIT_MVT,
+            format!("MLT decoding error in tile {}/{}/{}: {}", z, x, y, detail),
+        ),
+    }
 }
 
-/// Decompresses each of `inputs` as needed and decodes it. The buffers in
-/// `scratch` hold the decompressed bytes.
+/// Decompresses each of `inputs` as needed into `buffers` and returns the
+/// uncompressed slice for each input.
+pub fn decompress_all<'a>(
+    inputs: &[&'a [u8]],
+    buffers: &'a mut [Vec<u8>],
+    decompressor: &mut libdeflater::Decompressor,
+) -> Result<Vec<&'a [u8]>> {
+    // Decompress all first, so that the returned slices can borrow the buffers.
+    for (data, buf) in inputs.iter().zip(buffers.iter_mut()) {
+        buf.clear();
+        if is_compressed(data) && !decompress(decompressor, data, buf) {
+            // tippecanoe-rs's decompress has said why
+            return Err(Error::new(EXIT_MVT, String::new()));
+        }
+    }
+    let buffers: &'a [Vec<u8>] = &*buffers;
+    Ok(inputs
+        .iter()
+        .zip(buffers.iter())
+        .map(|(data, buf)| {
+            if is_compressed(data) {
+                buf.as_slice()
+            } else {
+                *data
+            }
+        })
+        .collect())
+}
+
+/// Decodes already-decompressed tiles according to each input's format.
+pub fn decode_raw<'a>(
+    raw: &[&'a [u8]],
+    formats: &[TileFormat],
+    z: i32,
+    x: u32,
+    y: u32,
+) -> Result<Vec<Decoded<'a>>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (&src, &format) in raw.iter().zip(formats.iter()) {
+        out.push(
+            Decoded::decode_format(src, format)
+                .map_err(|detail| decode_error(format, z, x, y, &detail))?,
+        );
+    }
+    Ok(out)
+}
+
+/// Decompresses each MVT input in `inputs` as needed and decodes it.
 pub fn decode_all<'a>(
     inputs: &'a [&'a [u8]],
     buffers: &'a mut [Vec<u8>],
@@ -603,20 +895,88 @@ pub fn decode_all<'a>(
     x: u32,
     y: u32,
 ) -> Result<Vec<Decoded<'a>>> {
-    // Decompress all first, so that the decoded tiles can borrow the buffers.
-    for (data, buf) in inputs.iter().zip(buffers.iter_mut()) {
-        buf.clear();
-        if is_compressed(data) && !decompress(decompressor, data, buf) {
-            // tippecanoe-rs's decompress has said why
-            return Err(Error::new(EXIT_MVT, String::new()));
+    let raw = decompress_all(inputs, buffers, decompressor)?;
+    let formats = vec![TileFormat::Mvt; raw.len()];
+    decode_raw(&raw, &formats, z, x, y)
+}
+
+/// Collects bounds, layer zoom ranges, feature counts and tilestats for
+/// `tiles` without modifying or re-encoding them. Returns false if no feature
+/// is present.
+pub fn collect_stats_and_bounds(
+    tiles: &[Decoded<'_>],
+    z: i32,
+    x: u32,
+    y: u32,
+    acc: &mut Accum,
+) -> Result<bool> {
+    let mut anything = false;
+    for tile in tiles {
+        for layer in &tile.layers {
+            let mut bounds = Bounds::new();
+            let mut features_added = false;
+            let mut layer_stats: Option<usize> = None;
+            let name = layer.name.as_ref();
+
+            for feat in &layer.features {
+                let tags = &tile.tags[feat.tags.start as usize..feat.tags.end as usize];
+                let li = *layer_stats.get_or_insert_with(|| acc.layer(name, z));
+                let max_samples = acc.max_samples;
+                let stats = &mut acc.layers[li].1;
+                for t in (0..tags.len().saturating_sub(1)).step_by(2) {
+                    let key = layer
+                        .keys
+                        .get(tags[t] as usize)
+                        .map(|k| k.as_ref())
+                        .ok_or_else(|| bad_index(z, x, y))?;
+                    let val = layer
+                        .values
+                        .get(tags[t + 1] as usize)
+                        .ok_or_else(|| bad_index(z, x, y))?;
+                    let (ty, s) = val.serial();
+                    stats.add(key, ty, &s, val.number(), max_samples);
+                }
+
+                let commands = &tile.geoms[feat.geom.start as usize..feat.geom.end as usize];
+                let mut zero = false;
+                for_each_point(commands, |p| {
+                    if p.op == MVT_MOVETO || p.op == MVT_LINETO {
+                        if layer.extent == 0 {
+                            zero = true;
+                        } else {
+                            bounds.add(p, layer.extent, z, x, y);
+                        }
+                    }
+                });
+                if zero {
+                    return Err(zero_extent(name, z, x, y));
+                }
+
+                features_added = true;
+                anything = true;
+                stats.zoom(z);
+                if feat.type_ == MVT_POINT {
+                    stats.points += 1;
+                } else if feat.type_ == MVT_LINESTRING {
+                    stats.lines += 1;
+                } else if feat.type_ == MVT_POLYGON {
+                    stats.polygons += 1;
+                }
+            }
+
+            if features_added {
+                acc.bounds(
+                    bounds.minx,
+                    bounds.miny,
+                    bounds.maxx,
+                    bounds.maxy,
+                    bounds.minx2,
+                    bounds.maxx2,
+                );
+            }
         }
     }
-    let mut out = Vec::with_capacity(inputs.len());
-    for (data, buf) in inputs.iter().zip(buffers.iter()) {
-        let src: &'a [u8] = if is_compressed(data) { buf } else { data };
-        out.push(Decoded::decode(src).map_err(|_| decode_error(z, x, y))?);
-    }
-    Ok(out)
+    Ok(anything)
 }
 
 /// The world coordinates `append_tile` collects for the bounding box of what

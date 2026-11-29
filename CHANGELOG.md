@@ -1,5 +1,15 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.15](https://github.com/birkskyum/manby/compare/v0.2.14...v0.2.15) - 2026-11-29
+
+### Added
+
+- *(tiler)* Enable fast fitting under --as-needed-per-tile and deprecate --fast ([#129](https://github.com/birkskyum/manby/pull/129))
+
+### Faster or smaller
+
+- *(tiler)* Parallelize upper zooms, pre-probe oversized tiles, and cut polygon/spool overhead ([#126](https://github.com/birkskyum/manby/pull/126))
+
 ## [0.2.14](https://github.com/birkskyum/manby/compare/v0.2.13...v0.2.14) - 2026-11-29
 
 ### Added

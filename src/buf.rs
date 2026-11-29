@@ -166,7 +166,15 @@ fn file_alloc(bytes: usize) -> Option<NonNull<u8>> {
         s.failed = true;
         return None;
     }
-    let p = map_region(file, off, len)?;
+    let Some(p) = map_region(file, off, len) else {
+        eprintln!(
+            "Warning: keeping everything in memory: failed to map {} bytes of temporary file ({})",
+            len,
+            std::io::Error::last_os_error()
+        );
+        s.failed = true;
+        return None;
+    };
     s.next += len as u64;
     s.mapped += len as u64;
     s.regions.insert(p as usize, (off, len));

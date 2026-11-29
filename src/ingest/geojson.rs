@@ -64,14 +64,210 @@ pub struct Reading<'a> {
     pub layername: &'a str,
 }
 
+/// Layout of a top-level GeoJSON `FeatureCollection` whose `"features": [...]`
+/// body can be split on newlines and parsed in parallel.
+pub struct FcLayout {
+    /// Byte offset immediately after the `[` of `"features": [`.
+    pub array_start: usize,
+    /// Byte offset of the `]` closing `"features": [...]`.
+    pub array_end: usize,
+    /// Hash objects completed inside the header before `"features": [`.
+    pub header_hashes: i64,
+    /// Any CRS warning messages produced by `check_crs` on the outer
+    /// `FeatureCollection` object, emitted once the features finish.
+    pub crs_messages: Vec<Message>,
+}
+
+/// Boundary state of a slice parsed from the inside of `"features": [...]`.
+#[derive(Clone, Copy, Debug)]
+pub struct ArraySliceResult {
+    pub leading_comma: bool,
+    pub items: usize,
+    pub trailing_comma: bool,
+}
+
+fn is_special_hash(j: Ref<'_, '_>) -> bool {
+    let Some(t) = j.hash_get(b"type") else {
+        return false;
+    };
+    if t.kind() != Kind::String {
+        return false;
+    }
+    let b = t.bytes();
+    b == b"Feature"
+        || b == b"FeatureCollection"
+        || GEOMETRY_NAMES.iter().any(|name| b == name.as_bytes())
+}
+
+/// Inspects the beginning and end of `input` (at most 64 KiB each) to see if
+/// it is a single top-level `FeatureCollection` whose `"features": [...]`
+/// array body can be parsed in parallel slices.
+pub fn find_feature_collection(input: &[u8], r: &Reading<'_>) -> Option<FcLayout> {
+    const WINDOW: usize = 65536;
+    let head = &input[..input.len().min(WINDOW)];
+    let (array_start, header_hashes) = Parser::scan_fc_header(head, is_special_hash)?;
+    if header_hashes >= 50 {
+        return None;
+    }
+
+    let tail_start = array_start.max(input.len().saturating_sub(WINDOW));
+    let mut checked = 0usize;
+    let mut pos = input.len();
+    while pos > tail_start && checked < 64 {
+        pos -= 1;
+        if input[pos] != b']' {
+            continue;
+        }
+        // Skip `]` inside coordinate arrays like `[1, 2]` or strings: the
+        // features array closes right after a feature `}` or an empty `[`.
+        let mut before = pos;
+        while before > array_start
+            && matches!(input[before - 1], b' ' | b'\t' | b'\r' | b'\n' | 0x1E)
+        {
+            before -= 1;
+        }
+        if before > array_start && input[before - 1] != b'}' {
+            continue;
+        }
+        checked += 1;
+
+        let mut shell = Vec::with_capacity(array_start + (input.len() - pos));
+        shell.extend_from_slice(&input[..array_start]);
+        shell.extend_from_slice(&input[pos..]);
+
+        let mut p = Parser::new(&shell);
+        let mut root_fc = false;
+        let mut valid = true;
+        let mut crs_chunk = Chunk::new(&[]);
+        while let Some(jid) = p.read_hash() {
+            let j = p.doc.get(jid);
+            if j.parent().is_none() {
+                if root_fc
+                    || j.hash_get(b"type").is_none_or(|t| {
+                        t.kind() != Kind::String || t.bytes() != b"FeatureCollection"
+                    })
+                {
+                    valid = false;
+                    break;
+                }
+                root_fc = true;
+                check_crs(r, &mut crs_chunk, j);
+            } else if is_special_hash(j) {
+                valid = false;
+                break;
+            }
+        }
+        if valid && root_fc && p.error.is_none() && p.at_end() {
+            return Some(FcLayout {
+                array_start,
+                array_end: pos,
+                header_hashes,
+                crs_messages: crs_chunk.messages,
+            });
+        }
+    }
+    None
+}
+
 /// tippecanoe's `parse_json` with a `json_serialize_action`: reads every
 /// feature in `input` into `chunk`. `found_features` is how many features the
 /// same parse found before `input`.
 pub fn parse(input: &[u8], r: &Reading<'_>, chunk: &mut Chunk, found_features: i64) {
     let mut p = Parser::new(input);
-    let mut found_hashes: i64 = 0;
+    parse_into(&mut p, r, chunk, found_features, 0, None);
+}
+
+/// Parses a byte slice taken from the body of a `FeatureCollection`'s
+/// `"features": [...]` array into `chunk`, returning its comma boundary state.
+pub fn parse_array_slice(
+    input: &[u8],
+    r: &Reading<'_>,
+    chunk: &mut Chunk,
+    found_features: i64,
+    initial_hashes: i64,
+) -> ArraySliceResult {
+    let (mut p, leading_comma) = Parser::new_in_array(input);
+    parse_into(&mut p, r, chunk, found_features, initial_hashes, None);
+    let (items, trailing_comma) = p.array_slice_end();
+    ArraySliceResult {
+        leading_comma,
+        items,
+        trailing_comma,
+    }
+}
+
+/// Serial streaming counterpart of [`parse`]: reads all of `input` in order,
+/// flushing bounded finished chunks every `flush_bytes` (or 100,000 features),
+/// releasing already-parsed input mapping pages and relieving pager memory as
+/// it goes. `on_chunk` returns `false` to stop early (e.g. on a fatal error).
+#[allow(clippy::too_many_arguments)]
+pub fn parse_streaming(
+    input: &[u8],
+    r: &Reading<'_>,
+    layers: &[String],
+    found_features: i64,
+    mapped: bool,
+    flush_bytes: usize,
+    progress: impl FnMut(usize),
+    on_chunk: impl FnMut(Chunk) -> bool,
+) {
+    let mut p = Parser::new(input);
+    let mut chunk = Chunk::new(layers);
+    let mut stream = StreamCtl {
+        input,
+        layers,
+        mapped,
+        flush_bytes: flush_bytes.max(1 << 18),
+        chunk_start: 0,
+        released: 65536.min(input.len()),
+        reported: 0,
+        progress: Box::new(progress),
+        on_chunk: Box::new(on_chunk),
+        stopped: false,
+    };
+    parse_into(&mut p, r, &mut chunk, found_features, 0, Some(&mut stream));
+    if !stream.stopped {
+        chunk.finish();
+        if mapped && stream.released < input.len() {
+            crate::mem::release_mapped(&input[stream.released..]);
+        }
+        if p.pos() > stream.reported {
+            (stream.progress)(p.pos() - stream.reported);
+        }
+        crate::buf::relieve();
+        (stream.on_chunk)(chunk);
+    } else if mapped && stream.released < p.pos() {
+        crate::mem::release_mapped(&input[stream.released..p.pos()]);
+    }
+}
+
+struct StreamCtl<'a> {
+    input: &'a [u8],
+    layers: &'a [String],
+    mapped: bool,
+    flush_bytes: usize,
+    chunk_start: usize,
+    released: usize,
+    reported: usize,
+    progress: Box<dyn FnMut(usize) + 'a>,
+    on_chunk: Box<dyn FnMut(Chunk) -> bool + 'a>,
+    stopped: bool,
+}
+
+fn parse_into(
+    p: &mut Parser<'_>,
+    r: &Reading<'_>,
+    chunk: &mut Chunk,
+    found_features: i64,
+    initial_hashes: i64,
+    mut stream: Option<&mut StreamCtl<'_>>,
+) {
+    let mut found_hashes: i64 = initial_hashes;
     let mut found_geometries: i64 = 0;
     let mut found_features_here: i64 = 0;
+    let mut chunk_features_here: i64 = 0;
+    let mut chunk_geometries_here: i64 = 0;
+    let mut chunk_hashes_here: i64 = 0;
 
     loop {
         let jid = match p.read_hash() {
@@ -99,6 +295,7 @@ pub fn parse(input: &[u8], r: &Reading<'_>, chunk: &mut Chunk, found_features: i
         let j = p.doc.get(jid);
 
         found_hashes += 1;
+        chunk_hashes_here += 1;
         if found_hashes == 50 && found_features + found_features_here == 0 && found_geometries == 0
         {
             chunk.message(
@@ -139,10 +336,28 @@ pub fn parse(input: &[u8], r: &Reading<'_>, chunk: &mut Chunk, found_features: i
 
             if is_geometry {
                 found_geometries += 1;
+                chunk_geometries_here += 1;
                 chunk.bare_before_feature = true;
 
-                add_feature(r, chunk, p.line, j, false, None, None, None, j);
+                let use_heap = stream.is_some() && chunk.geometry.len() < (16 << 20);
+                if use_heap {
+                    crate::buf::on_heap(|| {
+                        add_feature(r, chunk, p.line, j, false, None, None, None, j);
+                    });
+                } else {
+                    add_feature(r, chunk, p.line, j, false, None, None, None, j);
+                }
                 p.free_last(jid);
+                if maybe_flush(
+                    p.pos(),
+                    chunk,
+                    &mut stream,
+                    &mut chunk_features_here,
+                    &mut chunk_geometries_here,
+                    &mut chunk_hashes_here,
+                ) {
+                    break;
+                }
                 continue;
             }
         }
@@ -163,6 +378,7 @@ pub fn parse(input: &[u8], r: &Reading<'_>, chunk: &mut Chunk, found_features: i
             );
         }
         found_features_here += 1;
+        chunk_features_here += 1;
 
         let geometry = match j.hash_get(b"geometry") {
             Some(g) => g,
@@ -189,7 +405,8 @@ pub fn parse(input: &[u8], r: &Reading<'_>, chunk: &mut Chunk, found_features: i
         let tippecanoe = j.hash_get(b"tippecanoe");
         let id = j.hash_get(b"id");
 
-        match geometry.hash_get(b"geometries") {
+        let use_heap = stream.is_some() && chunk.geometry.len() < (16 << 20);
+        let mut emit = || match geometry.hash_get(b"geometries") {
             Some(g) if g.kind() == Kind::Array => {
                 add_feature(r, chunk, p.line, g, true, properties, id, tippecanoe, j);
             }
@@ -198,14 +415,72 @@ pub fn parse(input: &[u8], r: &Reading<'_>, chunk: &mut Chunk, found_features: i
                     r, chunk, p.line, geometry, false, properties, id, tippecanoe, j,
                 );
             }
+        };
+        if use_heap {
+            crate::buf::on_heap(emit);
+        } else {
+            emit();
         }
 
         p.free_last(jid);
+        if maybe_flush(
+            p.pos(),
+            chunk,
+            &mut stream,
+            &mut chunk_features_here,
+            &mut chunk_geometries_here,
+            &mut chunk_hashes_here,
+        ) {
+            break;
+        }
     }
 
-    chunk.found_features = found_features_here;
-    chunk.found_geometries = found_geometries;
-    chunk.found_hashes = found_hashes;
+    chunk.found_features = chunk_features_here;
+    chunk.found_geometries = chunk_geometries_here;
+    chunk.found_hashes = chunk_hashes_here;
+}
+
+fn maybe_flush(
+    pos: usize,
+    chunk: &mut Chunk,
+    stream: &mut Option<&mut StreamCtl<'_>>,
+    chunk_features: &mut i64,
+    chunk_geometries: &mut i64,
+    chunk_hashes: &mut i64,
+) -> bool {
+    let Some(s) = stream.as_deref_mut() else {
+        return false;
+    };
+    if chunk.fatal.is_some() {
+        return false;
+    }
+    if chunk.features.is_empty()
+        || (pos.saturating_sub(s.chunk_start) < s.flush_bytes && chunk.features.len() < 100_000)
+    {
+        return false;
+    }
+    let mut next = Chunk::new(s.layers);
+    next.once = chunk.once.clone();
+    let mut done = std::mem::replace(chunk, next);
+    done.found_features = std::mem::take(chunk_features);
+    done.found_geometries = std::mem::take(chunk_geometries);
+    done.found_hashes = std::mem::take(chunk_hashes);
+    done.finish();
+    s.chunk_start = pos;
+    if s.mapped && pos > s.released {
+        crate::mem::release_mapped(&s.input[s.released..pos]);
+        s.released = pos;
+    }
+    if pos > s.reported {
+        (s.progress)(pos - s.reported);
+        s.reported = pos;
+    }
+    crate::buf::relieve();
+    if !(s.on_chunk)(done) {
+        s.stopped = true;
+        return true;
+    }
+    false
 }
 
 fn check_crs(r: &Reading<'_>, chunk: &mut Chunk, j: Ref<'_, '_>) {

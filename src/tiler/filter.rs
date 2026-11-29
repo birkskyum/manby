@@ -146,7 +146,7 @@ pub fn prefilter_tile(
         out.store
             .set_extras(fi as usize, sf.id, sf.extent, sf.label_point);
 
-        let geom_start = out.rt.geom.len() as u32;
+        let geom_start = out.rt.geom.len() as u64;
         let geom_len = sf.geometry.len() as u32;
         out.rt.geom.push(sf.geometry);
         out.rt.cands.push(Cand {

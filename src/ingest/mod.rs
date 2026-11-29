@@ -1481,9 +1481,10 @@ fn read_arrow(
     let mut numbering = Batched::new(cpus, *overall_offset);
     let batch = numbering.batch();
     // Rows read in parallel at a time: whole batches, so that each window's
-    // ranges are those of the whole table, up to about 256k rows or 256 MB.
+    // ranges are those of the whole table, up to about 256k rows or a share of
+    // the memory budget (capped at 256 MB).
     let window = batch * WINDOW_ROWS.div_ceil(batch);
-    const WINDOW_BYTES: usize = 256 << 20;
+    let window_bytes = (r.cfg.o.memory_budget() / 8).clamp(8 << 20, 256 << 20) as usize;
 
     let mut batches = batches;
     let mut pending: Vec<RecordBatch> = Vec::new();
@@ -1511,7 +1512,7 @@ fn read_arrow(
                 rows += b.num_rows();
                 bytes += b.get_array_memory_size();
                 pending.push(b);
-                if (rows < window && bytes < WINDOW_BYTES) || rows < batch {
+                if (rows < window && bytes < window_bytes) || rows < batch {
                     continue;
                 }
                 false

@@ -182,15 +182,15 @@ mod imp {
     use tippecanoe::errors::EXIT_OPEN;
     use url::Url;
 
-    use super::super::arrow::{Batches, Kept, Table, WorldBox, row_groups};
+    use super::super::arrow::{
+        Batches, Kept, Table, WorldBox, batch_size_for_row_group, row_groups, target_batch_bytes,
+    };
     use super::super::serialize::Config;
     use super::{glob, redact_urls, split_pattern, split_query};
     use crate::{Error, Result};
 
     /// Row groups fetched at once.
     const CONCURRENT: usize = 8;
-    /// Rows a reader decodes at a time, as for a local file.
-    const BATCH_ROWS: usize = 8192;
 
     fn open_error(url: &str, e: impl std::fmt::Display) -> Error {
         Error::new(EXIT_OPEN, format!("{}: {}", url, e))
@@ -564,11 +564,14 @@ mod imp {
     async fn fetch(
         job: Job,
         schema: SchemaRef,
+        target_bytes: u64,
     ) -> std::result::Result<Vec<RecordBatch>, ArrowError> {
+        let batch_size =
+            batch_size_for_row_group(job.metadata.metadata(), &job.mask, job.group, target_bytes);
         let stream = ParquetRecordBatchStreamBuilder::new_with_metadata(job.reader, job.metadata)
             .with_projection(job.mask)
             .with_row_groups(vec![job.group])
-            .with_batch_size(BATCH_ROWS)
+            .with_batch_size(batch_size)
             .build()
             .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
         let batches: Vec<RecordBatch> = stream
@@ -677,6 +680,7 @@ mod imp {
             }
         }
 
+        let target_bytes = target_batch_bytes(cfg.o.memory_budget(), CONCURRENT);
         // fetched a few row groups at once, on the runtime's threads, and
         // handed over in order
         let (tx, rx) = sync_channel::<std::result::Result<RecordBatch, ArrowError>>(64);
@@ -684,7 +688,7 @@ mod imp {
         std::thread::spawn(move || {
             runtime.block_on(async move {
                 let mut fetched = futures::stream::iter(jobs)
-                    .map(|job| tokio::spawn(fetch(job, out.clone())))
+                    .map(|job| tokio::spawn(fetch(job, out.clone(), target_bytes)))
                     .buffered(CONCURRENT);
                 while let Some(done) = fetched.next().await {
                     let batches = match done {

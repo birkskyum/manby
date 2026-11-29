@@ -17,21 +17,32 @@
 //!   says so. A table in another CRS is refused.
 
 use std::borrow::Cow;
+#[cfg(not(target_family = "wasm"))]
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::ops::Range;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::{Arc, Mutex, mpsc};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
+use parquet::file::metadata::ParquetMetaData;
 use tippecanoe::errors::{EXIT_IMPOSSIBLE, EXIT_READ};
 use tippecanoe::geometry::{Draw, DrawVec, VT_CLOSEPATH, VT_LINETO, VT_MOVETO};
 use tippecanoe::jsonpull::{JsonPull, JsonRef, JsonType};
 use tippecanoe::milo::dtoa_milo;
 use tippecanoe::mvt::{MVT_BOOL, MVT_DOUBLE, MVT_STRING};
+#[cfg(not(target_family = "wasm"))]
+use tippecanoe::platform::FileAt;
 use tippecanoe::projection::PROJECTIONS;
 
 use crate::crs::{Project, Reprojection};
@@ -44,8 +55,69 @@ use crate::Error;
 /// The record batches of a table, in order.
 pub type Batches = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>> + Send>;
 
-/// Rows a GeoParquet reader decodes at a time.
+/// Rows a GeoParquet reader decodes at a time, at most.
 const BATCH_ROWS: usize = 8192;
+/// Smallest batch size when large geometries or list-heavy columns cap rows.
+const MIN_BATCH_ROWS: usize = 64;
+/// Upper bound on estimated uncompressed Arrow memory per decoded batch.
+const MAX_BATCH_BYTES: u64 = 16 << 20;
+/// Maximum concurrent worker threads decoding local GeoParquet row groups.
+#[cfg(not(target_family = "wasm"))]
+const MAX_PARQUET_WORKERS: usize = 8;
+
+/// Target decoded batch byte cap scaled to the memory budget and worker count.
+pub(super) fn target_batch_bytes(budget: u64, workers: usize) -> u64 {
+    let denom = (workers.max(1) as u64).saturating_mul(16);
+    (budget / denom).clamp(2 << 20, MAX_BATCH_BYTES)
+}
+
+/// Picks a row batch size for `group` that keeps decoded Arrow buffers within
+/// `target_bytes`, accounting for both large geometries/strings and list or
+/// repeated columns whose leaf value counts far exceed `num_rows`.
+pub(super) fn batch_size_for_row_group(
+    metadata: &ParquetMetaData,
+    mask: &ProjectionMask,
+    group: usize,
+    target_bytes: u64,
+) -> usize {
+    let rg = metadata.row_group(group);
+    let rg_rows = rg.num_rows();
+    if rg_rows <= 0 {
+        return BATCH_ROWS;
+    }
+    let rg_rows = rg_rows as u64;
+    let mut est_bytes: u64 = 0;
+    for leaf in 0..rg.num_columns() {
+        if !mask.leaf_included(leaf) {
+            continue;
+        }
+        let col = rg.column(leaf);
+        let uncomp = col.uncompressed_size().max(0) as u64;
+        let vals = col.num_values().max(0) as u64;
+        // Repeated/list columns expand into many more leaf values than rows;
+        // charge per-element overhead for Arrow offsets, validity, and decoded
+        // buffers even when the Parquet pages are highly dictionary/RLE-packed.
+        let excess = vals.saturating_sub(rg_rows);
+        est_bytes = est_bytes.saturating_add(uncomp.max(vals.saturating_mul(8)));
+        est_bytes = est_bytes.saturating_add(excess.saturating_mul(16));
+    }
+    let bytes_per_row = (est_bytes / rg_rows).max(1);
+    let rows = (target_bytes / bytes_per_row).clamp(MIN_BATCH_ROWS as u64, BATCH_ROWS as u64);
+    (rows as usize).min(rg_rows as usize).max(1)
+}
+
+fn batch_size_for_groups(
+    metadata: &ParquetMetaData,
+    mask: &ProjectionMask,
+    groups: &[usize],
+    target_bytes: u64,
+) -> usize {
+    groups
+        .iter()
+        .map(|&g| batch_size_for_row_group(metadata, mask, g, target_bytes))
+        .min()
+        .unwrap_or(BATCH_ROWS)
+}
 
 fn read_error(fname: &str, e: impl std::fmt::Display) -> Error {
     Error::new(EXIT_READ, format!("{}: {}", fname, e))
@@ -94,6 +166,107 @@ pub fn without_extension(name: &str) -> &str {
 /// The row groups a reader kept, of how many, where `--bbox` picked them.
 pub type Kept = Option<(usize, usize)>;
 
+/// Thread-safe positioned Parquet reader backed by a shared `File` using
+/// `pread`/`seek_read` (`FileAt`) rather than `File::try_clone` + `seek`.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone)]
+struct PositionedFile {
+    file: Arc<File>,
+    len: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct PositionedRead {
+    file: Arc<File>,
+    pos: u64,
+    len: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Read for PositionedRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let max = ((self.len - self.pos) as usize).min(buf.len());
+        let n = self.file.read_at(&mut buf[..max], self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl parquet::file::reader::Length for PositionedFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl parquet::file::reader::ChunkReader for PositionedFile {
+    type T = BufReader<PositionedRead>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(BufReader::new(PositionedRead {
+            file: self.file.clone(),
+            pos: start,
+            len: self.len,
+        }))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
+        if start.saturating_add(length as u64) > self.len {
+            return Err(parquet::errors::ParquetError::EOF(format!(
+                "Expected to read {} bytes at offset {}, while file has length {}",
+                length, start, self.len
+            )));
+        }
+        let mut buf = vec![0u8; length];
+        self.file.read_exact_at(&mut buf, start)?;
+        Ok(buf.into())
+    }
+}
+
+/// Decodes Parquet row groups across a bounded worker pool while yielding
+/// batches in exact row-group order.
+#[cfg(not(target_family = "wasm"))]
+struct ParallelParquetReader {
+    current: Option<mpsc::Receiver<Result<RecordBatch, ArrowError>>>,
+    receivers: VecDeque<mpsc::Receiver<Result<RecordBatch, ArrowError>>>,
+    cancelled: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Iterator for ParallelParquetReader {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(rx) = &self.current {
+                match rx.recv() {
+                    Ok(item) => return Some(item),
+                    Err(_) => self.current = None,
+                }
+            }
+            self.current = Some(self.receivers.pop_front()?);
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for ParallelParquetReader {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        // Drop receivers before joining so workers blocked in `send` wake up.
+        self.current = None;
+        self.receivers.clear();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// A GeoParquet file's batches and schema, with only the columns that the
 /// features use, and with `bbox` only the row groups that may overlap it.
 pub fn open_parquet(
@@ -102,40 +275,181 @@ pub fn open_parquet(
     cfg: &Config<'_>,
     bbox: Option<&WorldBox>,
 ) -> crate::Result<(SchemaRef, Batches, Kept)> {
-    // Reading a File clones it, which WebAssembly can't, so there the file
-    // is read into memory.
+    let budget = cfg.o.memory_budget();
     #[cfg(target_family = "wasm")]
-    let file = {
-        use std::io::Read;
+    {
+        // Reading a File clones it, which WebAssembly can't, so there the file
+        // is read into memory.
         let mut file = file;
         let mut data = Vec::new();
         file.read_to_end(&mut data)
             .map_err(|e| read_error(fname, e))?;
-        bytes::Bytes::from(data)
-    };
-    open_parquet_from(file, fname, cfg, bbox)
+        let data = bytes::Bytes::from(data);
+        let metadata = ArrowReaderMetadata::load(&data, ArrowReaderOptions::new())
+            .map_err(|e| read_error(fname, e))?;
+        let full = Table::new(metadata.schema(), fname, cfg)?;
+        let mask = ProjectionMask::roots(metadata.parquet_schema(), full.columns.clone());
+        let (groups, kept) = selected_row_groups(&metadata, &full, bbox);
+        let target_bytes = target_batch_bytes(budget, 1);
+        let (schema, batches) =
+            open_parquet_single(data, metadata, mask, groups, target_bytes, fname)?;
+        Ok((schema, batches, kept))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let len = file.metadata().map_err(|e| read_error(fname, e))?.len();
+        let pf = PositionedFile {
+            file: Arc::new(file),
+            len,
+        };
+        let metadata = ArrowReaderMetadata::load(&pf, ArrowReaderOptions::new())
+            .map_err(|e| read_error(fname, e))?;
+        let full = Table::new(metadata.schema(), fname, cfg)?;
+        let mask = ProjectionMask::roots(metadata.parquet_schema(), full.columns.clone());
+        let (groups, kept) = selected_row_groups(&metadata, &full, bbox);
+
+        let max_by_budget = (budget / (64 << 20)).max(1) as usize;
+        let workers = cfg
+            .o
+            .thread_count()
+            .clamp(1, MAX_PARQUET_WORKERS)
+            .min(max_by_budget)
+            .min(groups.len());
+        let target_bytes = target_batch_bytes(budget, workers);
+
+        if groups.len() <= 1 || workers <= 1 {
+            let (schema, batches) =
+                open_parquet_single(pf, metadata, mask, groups, target_bytes, fname)?;
+            return Ok((schema, batches, kept));
+        }
+
+        let schema =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(pf.clone(), metadata.clone())
+                .with_projection(mask.clone())
+                .with_row_groups(Vec::new())
+                .build()
+                .map_err(|e| read_error(fname, e))?;
+        let schema = arrow_array::RecordBatchReader::schema(&schema);
+
+        let mut jobs = VecDeque::with_capacity(groups.len());
+        let mut receivers = VecDeque::with_capacity(groups.len());
+        for group in groups {
+            let (tx, rx) = mpsc::sync_channel::<Result<RecordBatch, ArrowError>>(2);
+            jobs.push_back((group, tx));
+            receivers.push_back(rx);
+        }
+        let jobs = Arc::new(Mutex::new(jobs));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let pf = pf.clone();
+            let metadata = metadata.clone();
+            let mask = mask.clone();
+            let jobs = jobs.clone();
+            let cancelled = cancelled.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("manby-parquet".to_string())
+                .spawn(move || {
+                    loop {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        let Some((group, tx)) = next else {
+                            break;
+                        };
+                        let batch_size = batch_size_for_row_group(
+                            metadata.metadata(),
+                            &mask,
+                            group,
+                            target_bytes,
+                        );
+                        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                            pf.clone(),
+                            metadata.clone(),
+                        )
+                        .with_projection(mask.clone())
+                        .with_row_groups(vec![group])
+                        .with_batch_size(batch_size)
+                        .build();
+                        let reader = match reader {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = tx.send(Err(ArrowError::ExternalError(Box::new(e))));
+                                continue;
+                            }
+                        };
+                        for batch in reader {
+                            if cancelled.load(Ordering::Relaxed) || tx.send(batch).is_err() {
+                                cancelled.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                })
+            {
+                handles.push(handle);
+            }
+        }
+
+        if handles.is_empty() {
+            // Fall back cleanly if the OS refused to spawn worker threads.
+            let groups: Vec<usize> = jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .map(|(g, _)| g)
+                .collect();
+            let (schema, batches) =
+                open_parquet_single(pf, metadata, mask, groups, target_bytes, fname)?;
+            return Ok((schema, batches, kept));
+        }
+
+        let reader = ParallelParquetReader {
+            current: None,
+            receivers,
+            cancelled,
+            handles,
+        };
+        Ok((schema, Box::new(reader), kept))
+    }
 }
 
-fn open_parquet_from<R: parquet::file::reader::ChunkReader + 'static>(
-    file: R,
-    fname: &str,
-    cfg: &Config<'_>,
+fn selected_row_groups(
+    metadata: &ArrowReaderMetadata,
+    full: &Table,
     bbox: Option<&WorldBox>,
-) -> crate::Result<(SchemaRef, Batches, Kept)> {
-    let builder =
-        ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| read_error(fname, e))?;
-    let full = Table::new(builder.schema(), fname, cfg)?;
-    let mask = ProjectionMask::roots(builder.parquet_schema(), full.columns.clone());
-    let mut kept = None;
-    let mut builder = builder.with_projection(mask).with_batch_size(BATCH_ROWS);
-    if let Some(b) = bbox {
-        let groups = row_groups(builder.metadata(), builder.schema(), &full, b);
-        kept = Some((groups.len(), builder.metadata().num_row_groups()));
-        builder = builder.with_row_groups(groups);
+) -> (Vec<usize>, Kept) {
+    let total = metadata.metadata().num_row_groups();
+    match bbox {
+        Some(b) => {
+            let groups = row_groups(metadata.metadata(), metadata.schema(), full, b);
+            let kept = Some((groups.len(), total));
+            (groups, kept)
+        }
+        None => ((0..total).collect(), None),
     }
-    let reader = builder.build().map_err(|e| read_error(fname, e))?;
+}
+
+fn open_parquet_single<R: parquet::file::reader::ChunkReader + 'static>(
+    file: R,
+    metadata: ArrowReaderMetadata,
+    mask: ProjectionMask,
+    groups: Vec<usize>,
+    target_bytes: u64,
+    fname: &str,
+) -> crate::Result<(SchemaRef, Batches)> {
+    let batch_size = batch_size_for_groups(metadata.metadata(), &mask, &groups, target_bytes);
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
+        .with_projection(mask)
+        .with_row_groups(groups)
+        .with_batch_size(batch_size)
+        .build()
+        .map_err(|e| read_error(fname, e))?;
     let schema = arrow_array::RecordBatchReader::schema(&reader);
-    Ok((schema, Box::new(reader), kept))
+    Ok((schema, Box::new(reader)))
 }
 
 /// `--bbox` in tippecanoe's world coordinates at zoom 32, where y grows to
@@ -1414,5 +1728,151 @@ mod tests {
         assert_eq!(w.pos, b.len());
         let (x, y) = (PROJECTIONS[0].project)(11.4, 48.2, 32);
         assert_eq!((dv[0].x, dv[0].y), (x, y));
+    }
+
+    fn wkb_point(x: f64, y: f64) -> Vec<u8> {
+        let mut b = Vec::with_capacity(21);
+        b.push(1u8); // little-endian
+        b.extend_from_slice(&1u32.to_le_bytes()); // Point
+        b.extend_from_slice(&x.to_le_bytes());
+        b.extend_from_slice(&y.to_le_bytes());
+        b
+    }
+
+    struct TempPath(std::path::PathBuf);
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_parquet_path(label: &str) -> TempPath {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        TempPath(std::env::temp_dir().join(format!(
+            "manby-arrow-test-{}-{}-{}.parquet",
+            label,
+            std::process::id(),
+            nanos
+        )))
+    }
+
+    #[test]
+    fn parallel_parquet_preserves_order_and_handles_early_drop() {
+        use arrow_array::{BinaryArray, Int64Array};
+        use parquet::arrow::ArrowWriter;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("geometry", DataType::Binary, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+
+        let tmp = temp_parquet_path("order");
+        let file = File::create(&tmp.0).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        let total = 650i64;
+        for start in (0..total).step_by(100) {
+            let end = (start + 100).min(total);
+            let geoms: Vec<Vec<u8>> = (start..end)
+                .map(|i| wkb_point(-120.0 + i as f64 * 0.001, 35.0))
+                .collect();
+            let geom_arr: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+                geoms.iter().map(|v| v.as_slice()),
+            ));
+            let id_arr: ArrayRef = Arc::new(Int64Array::from_iter_values(start..end));
+            let batch = RecordBatch::try_new(schema.clone(), vec![geom_arr, id_arr]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+
+        let md = ArrowReaderMetadata::load(&File::open(&tmp.0).unwrap(), ArrowReaderOptions::new())
+            .unwrap();
+        assert_eq!(md.metadata().num_row_groups(), 7);
+
+        let collect_ids = |threads: usize| -> Vec<i64> {
+            let o = crate::Options {
+                threads,
+                ..Default::default()
+            };
+            let cfg = Config::new(&o);
+            let (_schema, batches, kept) =
+                open_parquet(File::open(&tmp.0).unwrap(), "test.parquet", &cfg, None).unwrap();
+            assert!(kept.is_none());
+            let mut ids = Vec::new();
+            for b in batches {
+                let b = b.unwrap();
+                let col = b.column(1).as_primitive::<Int64Type>();
+                ids.extend(col.values().iter().copied());
+            }
+            ids
+        };
+
+        let expected: Vec<i64> = (0..total).collect();
+        assert_eq!(collect_ids(1), expected);
+        assert_eq!(collect_ids(4), expected);
+
+        // Early drop after reading one batch must cleanly terminate workers.
+        let o = crate::Options {
+            threads: 4,
+            ..Default::default()
+        };
+        let cfg = Config::new(&o);
+        let (_schema, mut batches, _) =
+            open_parquet(File::open(&tmp.0).unwrap(), "test.parquet", &cfg, None).unwrap();
+        assert!(batches.next().is_some());
+        drop(batches);
+    }
+
+    #[test]
+    fn batch_size_shrinks_for_list_heavy_row_groups() {
+        use arrow_array::BinaryArray;
+        use arrow_array::builder::{Int64Builder, ListBuilder};
+        use parquet::arrow::ArrowWriter;
+
+        let list_field = Arc::new(Field::new("item", DataType::Int64, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("geometry", DataType::Binary, false),
+            Field::new("tags", DataType::List(list_field), false),
+        ]));
+
+        let tmp = temp_parquet_path("lists");
+        let file = File::create(&tmp.0).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        let rows = 500usize;
+        let geoms: Vec<Vec<u8>> = (0..rows).map(|_| wkb_point(0.0, 0.0)).collect();
+        let geom_arr: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+            geoms.iter().map(|v| v.as_slice()),
+        ));
+        let mut lb = ListBuilder::new(Int64Builder::new());
+        for _ in 0..rows {
+            for v in 0..2000i64 {
+                lb.values().append_value(v);
+            }
+            lb.append(true);
+        }
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![geom_arr, Arc::new(lb.finish())]).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let md = ArrowReaderMetadata::load(&File::open(&tmp.0).unwrap(), ArrowReaderOptions::new())
+            .unwrap();
+        let all_mask = ProjectionMask::all();
+        let geom_only = ProjectionMask::roots(md.parquet_schema(), [0]);
+
+        let bs_all = batch_size_for_row_group(md.metadata(), &all_mask, 0, 16 << 20);
+        let bs_geom = batch_size_for_row_group(md.metadata(), &geom_only, 0, 16 << 20);
+        assert!(
+            bs_all < bs_geom,
+            "expected list-heavy batch size ({bs_all}) < geometry-only ({bs_geom})"
+        );
+        assert!(
+            bs_all <= 400,
+            "expected list-heavy batch size <= 400, got {bs_all}"
+        );
+        assert_eq!(bs_geom, rows);
     }
 }

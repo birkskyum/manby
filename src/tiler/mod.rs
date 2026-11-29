@@ -319,7 +319,7 @@ impl TileOptions {
             timing: false,
             trace: false,
             tmpdir: std::path::PathBuf::from(&o.tmpdir),
-            rest_memory: (o.memory_budget() / 64).min(16 << 20) as usize,
+            rest_memory: (o.memory_budget() / 64).min(32 << 20) as usize,
             big_memory: (o.memory_budget() / 2).min(768 << 20) as usize,
             memory_budget: o.memory_budget(),
             mlt: (o.tile_format == crate::mlt::TileFormat::Mlt).then_some(

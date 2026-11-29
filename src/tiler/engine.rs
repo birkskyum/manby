@@ -174,6 +174,106 @@ const LIVE: &str = "a level's spools live until it is finalized";
 
 /// How many zoom levels the tiles may run ahead of the last finished level.
 const LOOKAHEAD: usize = 3;
+/// With `--as-needed-per-tile`, levels never repeat on a higher zoom-wide
+/// threshold, so small upper levels need not stall deeper zooms.
+const LOOKAHEAD_PER_TILE: usize = 8;
+
+/// Returns the single-tile root chain `iz..=z_deep` when every feature of
+/// `store` sits strictly inside one unclipped tile at each zoom, so those
+/// levels can read from `store` directly instead of serially cascading full
+/// child spools down from `iz`.
+fn direct_root_chain(ctx: &Ctx<'_>, root: TileInput) -> Vec<TileInput> {
+    let o = ctx.o;
+    let store = ctx.store;
+    let mut chain = vec![root];
+    if o.a(A_VARIABLE_DEPTH_PYRAMID)
+        || o.p(P_DUPLICATION)
+        || o.shard.is_some()
+        || o.iz < o.minzoom
+        || o.iz >= o.maxzoom
+        || o.geometry_scale < 0
+    {
+        return chain;
+    }
+
+    let b = store.bbox;
+    if b[0] > b[2] || b[1] > b[3] {
+        return chain;
+    }
+    // Account for `scale_geometry` rounding each vertex by up to one scaled unit.
+    let margin = 1i64 << o.geometry_scale;
+    let bb = [
+        b[0].saturating_sub(margin),
+        b[1].saturating_sub(margin),
+        b[2].saturating_add(margin),
+        b[3].saturating_add(margin),
+    ];
+    let world = 1i64 << 32;
+    let z0_buf = world * (o.buffer as i64).max(0) / 256;
+    if bb[0] <= z0_buf || bb[2] >= world - z0_buf || bb[1] <= 0 || bb[3] >= world {
+        return chain;
+    }
+    if !store
+        .features
+        .iter()
+        .all(|f| f.tippecanoe_maxzoom == -1 && f.geom_len > 0)
+    {
+        return chain;
+    }
+
+    let (mut cur_z, mut cur_x, mut cur_y) = (o.iz, o.ix, o.iy);
+    while cur_z < o.maxzoom {
+        let next_z = cur_z + 1;
+        if next_z > 24 || 32 - next_z < o.geometry_scale {
+            break;
+        }
+        let (sx, sy) = if cur_z == 0 {
+            (0i64, 0i64)
+        } else {
+            (
+                (cur_x << (32 - cur_z)) as i64,
+                (cur_y << (32 - cur_z)) as i64,
+            )
+        };
+        let rel = [bb[0] - sx, bb[1] - sy, bb[2] - sx, bb[3] - sy];
+        if tippecanoe::geometry::quick_check(&rel, cur_z, o.buffer as i64) != 1 {
+            break;
+        }
+        // Mirror `read::rewrite` child-tile bounds for `span = 2`.
+        let unit = (1i32 << (32 - next_z - 8)) as i64;
+        let mut bbox2 = [0i64; 4];
+        for (dst, &v) in bbox2.iter_mut().zip(rel.iter()) {
+            *dst = v / unit;
+        }
+        bbox2[0] -= (o.buffer + 1) as i64;
+        bbox2[1] -= (o.buffer + 1) as i64;
+        bbox2[2] += o.buffer as i64;
+        bbox2[3] += o.buffer as i64;
+        for v in bbox2.iter_mut() {
+            if *v < 0 {
+                *v = 0;
+            }
+            if *v >= 512 {
+                *v = 256;
+            }
+            *v /= 256;
+        }
+        if bbox2[0] != bbox2[2] || bbox2[1] != bbox2[3] {
+            break;
+        }
+        cur_x = cur_x * 2 + bbox2[0] as u32;
+        cur_y = cur_y * 2 + bbox2[1] as u32;
+        cur_z = next_z;
+        chain.push(TileInput::root(
+            cur_z,
+            cur_x,
+            cur_y,
+            store.features.len(),
+            o.estimated_complexity,
+        ));
+    }
+    chain
+}
 
 /// A tile whose reading and making takes about this much memory or more
 /// counts as big. Big tiles run together only as far as their memory
@@ -877,6 +977,8 @@ struct Driver<'d, 's> {
     /// `--shard`: the tiles this run reads and makes, and what it found.
     shard: Option<crate::shard::Range>,
     tiling: super::ShardTiling,
+    /// Deepest pre-seeded single-tile root level (`0` when not active).
+    direct_deep: usize,
 }
 
 /// Runs the tiling: a coordinator on the calling thread that hands the tiles
@@ -927,19 +1029,37 @@ pub fn drive<'s>(
         big_memory: o.big_memory as u64,
         shard: o.shard,
         tiling: super::ShardTiling::default(),
+        direct_deep: 0,
     };
 
     let root = root.filter(|r| o.shard.is_none_or(|s| s.keeps(r.z, r.x, r.y)));
     if let Some(root) = root {
-        d.levels.push(Level::new(
-            o.iz,
-            o.iz,
-            o,
-            Spool::new(&o.tmpdir, &ctx.rest),
-            &ctx.rest,
-        ));
-        d.add_input(0, root);
-        d.level_inputs_complete(0);
+        let chain = direct_root_chain(ctx, root);
+        let deep = chain.len() - 1;
+        d.direct_deep = deep;
+        let coords: Vec<(u32, u32)> = chain.iter().map(|t| (t.x, t.y)).collect();
+        for (k, ti) in chain.into_iter().enumerate() {
+            d.levels.push(Level::new(
+                ti.z,
+                ti.z,
+                o,
+                Spool::new(&o.tmpdir, &ctx.rest),
+                &ctx.rest,
+            ));
+            d.add_input(k, ti);
+            if k < deep {
+                let (cx, cy) = coords[k + 1];
+                let level = &mut d.levels[k];
+                level.slots[0].flags |= READ;
+                level.unread = 0;
+                level.wrote_child(0, cx, cy);
+            }
+        }
+        for k in 0..=deep {
+            if !d.levels[k].inputs_complete {
+                d.level_inputs_complete(k);
+            }
+        }
     }
 
     loop {
@@ -1020,7 +1140,11 @@ impl<'d, 's> Driver<'d, 's> {
     fn pump(&mut self) {
         let mut deferred: Vec<(usize, u32)> = Vec::new();
         while self.in_flight < self.max_in_flight {
-            let Some(k) = (0..self.levels.len()).find(|&k| !self.levels[k].queue.is_empty()) else {
+            let Some(k) = (self.direct_deep > 0
+                && self.levels[self.direct_deep].unread > 0
+                && !self.levels[self.direct_deep].queue.is_empty())
+            .then_some(self.direct_deep)
+            .or_else(|| (0..self.levels.len()).find(|&k| !self.levels[k].queue.is_empty())) else {
                 break;
             };
             let idx = self.levels[k].queue.pop_front().unwrap();
@@ -1105,9 +1229,14 @@ impl<'d, 's> Driver<'d, 's> {
     /// may be made, and it is not too far ahead of the finished levels.
     fn try_start(&mut self, k: usize) {
         let level = &self.levels[k];
+        let lookahead = if self.ctx.o.as_needed_per_tile && !self.variable_depth {
+            LOOKAHEAD_PER_TILE
+        } else {
+            LOOKAHEAD
+        };
         if level.started
             || self.stopped
-            || k >= self.finalized + LOOKAHEAD
+            || (k > self.direct_deep && k >= self.finalized + lookahead)
             || level.nextzoom.is_none()
             || level.z > self.maxzoom
         {

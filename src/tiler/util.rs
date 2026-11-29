@@ -137,12 +137,20 @@ pub fn add_sample_to<T: Copy>(vals: &mut Vec<T>, val: T, increment: &mut usize, 
     }
 }
 
-/// A rectangular placeholder for a polygon that cleaning made disappear.
-pub fn revive_polygon(geom: &DrawVec, mut area: f64, z: i32, detail: i32) -> DrawVec {
+/// A rectangular placeholder for a polygon that cleaning made disappear,
+/// given the sum of its vertex coordinates `(sx, sy)` and vertex count `n`.
+pub fn revive_polygon_at(
+    mut sx: i64,
+    mut sy: i64,
+    n: i64,
+    mut area: f64,
+    z: i32,
+    detail: i32,
+) -> DrawVec {
     let divisor: i64 = 1i64 << (32 - detail - z);
     area /= divisor.wrapping_mul(divisor) as f64;
 
-    if area == 0.0 {
+    if area == 0.0 || n <= 0 {
         return DrawVec::new();
     }
 
@@ -152,38 +160,23 @@ pub fn revive_polygon(geom: &DrawVec, mut area: f64, z: i32, detail: i32) -> Dra
         width = 1;
     }
 
-    let mut sx: i64 = 0;
-    let mut sy: i64 = 0;
-    let mut n: i64 = 0;
-    for g in geom {
-        if g.op == VT_MOVETO || g.op == VT_LINETO {
-            sx += g.x;
-            sy += g.y;
-            n += 1;
-        }
-    }
+    sx /= n;
+    sy /= n;
 
-    if n > 0 {
-        sx /= n;
-        sy /= n;
+    let width = width as i64;
+    let height = height as i64;
 
-        let width = width as i64;
-        let height = height as i64;
-
-        vec![
-            Draw::new(VT_MOVETO, sx - (width / 2), sy - (height / 2)),
-            Draw::new(VT_LINETO, sx - (width / 2) + width, sy - (height / 2)),
-            Draw::new(
-                VT_LINETO,
-                sx - (width / 2) + width,
-                sy - (height / 2) + height,
-            ),
-            Draw::new(VT_LINETO, sx - (width / 2), sy - (height / 2) + height),
-            Draw::new(VT_LINETO, sx - (width / 2), sy - (height / 2)),
-        ]
-    } else {
-        DrawVec::new()
-    }
+    vec![
+        Draw::new(VT_MOVETO, sx - (width / 2), sy - (height / 2)),
+        Draw::new(VT_LINETO, sx - (width / 2) + width, sy - (height / 2)),
+        Draw::new(
+            VT_LINETO,
+            sx - (width / 2) + width,
+            sy - (height / 2) + height,
+        ),
+        Draw::new(VT_LINETO, sx - (width / 2), sy - (height / 2) + height),
+        Draw::new(VT_LINETO, sx - (width / 2), sy - (height / 2)),
+    ]
 }
 
 /// Makes numbers of any type comparable as doubles, for `--order-by`.

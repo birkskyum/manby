@@ -11,12 +11,11 @@ use crate::geometry::{Point, PointF64};
 use crate::intersect_util::{
     get_edge_intersection, intersection_compare, round_point, update_current_x,
 };
-use crate::local_minimum::{LocalMinimum, LocalMinimumPtr, local_minimum_sorter};
+use crate::local_minimum::{LocalMinimum, LocalMinimumPtr};
 use crate::point::NIL;
 use crate::ring::RingManager;
 use crate::ring_util::{add_to_hot_pixels, sort_hot_pixels};
 use crate::scanbeam::{ScanbeamList, insert_sorted_scanbeam, pop_from_scanbeam, setup_scanbeam};
-use crate::stable_sort::stable_sort;
 use crate::util::wround;
 
 fn process_hot_pixel_intersections(
@@ -173,20 +172,18 @@ fn insert_local_minima_into_abl_hot_pixel(
 
 pub(crate) fn build_hot_pixels(
     minima_list: &[LocalMinimum],
+    minima_sorted: &[LocalMinimumPtr],
     bnds: &mut [Bound],
     manager: &mut RingManager,
+    active_bounds: &mut ActiveBoundList,
+    scanbeam: &mut ScanbeamList,
 ) -> Result<()> {
-    let mut active_bounds: ActiveBoundList = Vec::new();
-    let mut scanbeam: ScanbeamList = Vec::new();
+    active_bounds.clear();
+    scanbeam.clear();
     let mut scanline_y = i64::MAX;
-
-    let mut minima_sorted: Vec<LocalMinimumPtr> = (0..minima_list.len()).collect();
-    stable_sort(&mut minima_sorted, true, |&a, &b| {
-        local_minimum_sorter(&minima_list[a], &minima_list[b])
-    });
     let mut current_lm = 0;
 
-    setup_scanbeam(minima_list, &mut scanbeam);
+    setup_scanbeam(minima_list, scanbeam);
 
     // Estimate size for reserving hot pixels
     let mut reserve = 0;
@@ -196,24 +193,24 @@ pub(crate) fn build_hot_pixels(
     }
     manager.hot_pixels.reserve(reserve);
 
-    while pop_from_scanbeam(&mut scanline_y, &mut scanbeam) || current_lm != minima_sorted.len() {
-        process_hot_pixel_intersections(scanline_y, &mut active_bounds, bnds, manager)?;
+    while pop_from_scanbeam(&mut scanline_y, scanbeam) || current_lm != minima_sorted.len() {
+        process_hot_pixel_intersections(scanline_y, active_bounds, bnds, manager)?;
 
         insert_local_minima_into_abl_hot_pixel(
             scanline_y,
-            &minima_sorted,
+            minima_sorted,
             &mut current_lm,
             minima_list,
-            &mut active_bounds,
+            active_bounds,
             bnds,
             manager,
-            &mut scanbeam,
+            scanbeam,
         );
 
         process_hot_pixel_edges_at_top_of_scanbeam(
             scanline_y,
-            &mut scanbeam,
-            &mut active_bounds,
+            scanbeam,
+            active_bounds,
             bnds,
             manager,
         );

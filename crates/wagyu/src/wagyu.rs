@@ -1,13 +1,17 @@
 //! Port of `wagyu.hpp`.
 
+use crate::active_bound_list::ActiveBoundList;
 use crate::bound::Bound;
 use crate::build_local_minima_list::add_linear_ring;
 use crate::build_result::build_result;
 use crate::config::{ClipType, Error, FillType, PolygonType};
+use crate::edge::Edge;
 use crate::geometry::{BoundingBox, MultiPolygon, Point, Polygon};
-use crate::local_minimum::LocalMinimum;
+use crate::local_minimum::{LocalMinimum, LocalMinimumPtr, local_minimum_sorter};
 use crate::ring::RingManager;
+use crate::scanbeam::ScanbeamList;
 use crate::snap_rounding::build_hot_pixels;
+use crate::stable_sort::stable_sort;
 use crate::topology_correction::correct_topology;
 use crate::vatti::execute_vatti;
 
@@ -17,6 +21,13 @@ pub struct Wagyu {
     /// The bounds that the C++ stores inside each local minimum.
     bounds: Vec<Bound>,
     reverse_output: bool,
+    // Reusable scratch arenas to avoid per-polygon heap churn when `Wagyu` is
+    // cleared and reused across calls.
+    manager: RingManager,
+    edge_buf: Vec<Edge>,
+    active_bounds: ActiveBoundList,
+    scanbeam: ScanbeamList,
+    minima_sorted: Vec<LocalMinimumPtr>,
 }
 
 impl Default for Wagyu {
@@ -31,6 +42,11 @@ impl Wagyu {
             minima_list: Vec::new(),
             bounds: Vec::new(),
             reverse_output: false,
+            manager: RingManager::new(),
+            edge_buf: Vec::new(),
+            active_bounds: Vec::new(),
+            scanbeam: Vec::new(),
+            minima_sorted: Vec::new(),
         }
     }
 
@@ -49,7 +65,13 @@ impl Wagyu {
 
     /// `add_ring`, returning the C++ exception as an error instead of panicking.
     pub fn try_add_ring(&mut self, pg: &[Point], p_type: PolygonType) -> Result<bool, Error> {
-        add_linear_ring(pg, &mut self.minima_list, &mut self.bounds, p_type)
+        add_linear_ring(
+            pg,
+            &mut self.minima_list,
+            &mut self.bounds,
+            &mut self.edge_buf,
+            p_type,
+        )
     }
 
     pub fn add_polygon(&mut self, ppg: &Polygon, p_type: PolygonType) -> bool {
@@ -129,22 +151,38 @@ impl Wagyu {
             return Ok(false);
         }
 
-        let mut manager = RingManager::new();
+        self.manager.clear();
+        self.minima_sorted.clear();
+        self.minima_sorted.extend(0..self.minima_list.len());
+        let minima_list = &self.minima_list;
+        stable_sort(&mut self.minima_sorted, true, |&a, &b| {
+            local_minimum_sorter(&minima_list[a], &minima_list[b])
+        });
 
-        build_hot_pixels(&self.minima_list, &mut self.bounds, &mut manager)?;
+        build_hot_pixels(
+            &self.minima_list,
+            &self.minima_sorted,
+            &mut self.bounds,
+            &mut self.manager,
+            &mut self.active_bounds,
+            &mut self.scanbeam,
+        )?;
 
         execute_vatti(
             &self.minima_list,
+            &self.minima_sorted,
             &mut self.bounds,
-            &mut manager,
+            &mut self.manager,
+            &mut self.active_bounds,
+            &mut self.scanbeam,
             cliptype,
             subject_fill_type,
             clip_fill_type,
         )?;
 
-        correct_topology(&mut manager)?;
+        correct_topology(&mut self.manager)?;
 
-        build_result(solution, &manager, self.reverse_output);
+        build_result(solution, &self.manager, self.reverse_output);
 
         Ok(true)
     }

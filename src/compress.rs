@@ -10,9 +10,12 @@
 //! same bytes as tippecanoe's loop that grows the buffer in steps.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use flate2::{Compress, Compression, FlushCompress, Status};
 use libdeflater::CompressionLvl;
+use xxhash_rust::xxh3::xxh3_128;
 
 /// A gzip compressor that keeps its zlib and libdeflate state between calls,
 /// so compressing a tile neither allocates nor clears that state again.
@@ -78,6 +81,116 @@ thread_local! {
 /// Gzip-compresses a tile, reusing a compressor kept per thread.
 pub fn gzip(data: &[u8], libdeflate: bool) -> Vec<u8> {
     GZIP.with(|g| g.borrow_mut().compress(data, libdeflate))
+}
+
+const SEEN_SLOTS: usize = 1 << 16;
+const MEMO_SHARDS: usize = 64;
+const MEMO_SLOTS: usize = 64;
+/// Only memoize tile payloads up to this size; repeated tiles (solid fills,
+/// single-feature tiles) are small and large tiles are almost always unique.
+const MEMO_MAX_INPUT: usize = 8192;
+/// Hard byte cap per shard (64 shards * 64 KiB = 4 MiB total).
+const MEMO_MAX_SHARD_BYTES: usize = 64 << 10;
+
+struct MemoEntry {
+    hash: u128,
+    libdeflate: bool,
+    raw: Box<[u8]>,
+    gz: Box<[u8]>,
+}
+
+impl MemoEntry {
+    fn bytes(&self) -> usize {
+        self.raw.len() + self.gz.len()
+    }
+}
+
+struct MemoShard {
+    slots: Vec<Option<MemoEntry>>,
+    bytes: usize,
+}
+
+impl Default for MemoShard {
+    fn default() -> MemoShard {
+        MemoShard {
+            slots: (0..MEMO_SLOTS).map(|_| None).collect(),
+            bytes: 0,
+        }
+    }
+}
+
+/// Bounded sharded memoization cache for gzip-compressing repeated tile
+/// payloads. Uses lock-free 2-hit admission so unique tiles never acquire a
+/// mutex or allocate cache entries, while repeated payloads (such as solid-fill
+/// polygon tiles) skip gzip completely with byte-identical output.
+pub struct GzipMemo {
+    seen: Box<[AtomicU32]>,
+    shards: Vec<Mutex<MemoShard>>,
+}
+
+impl Default for GzipMemo {
+    fn default() -> GzipMemo {
+        GzipMemo::new()
+    }
+}
+
+impl GzipMemo {
+    pub fn new() -> GzipMemo {
+        GzipMemo {
+            seen: (0..SEEN_SLOTS)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            shards: (0..MEMO_SHARDS).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    /// Returns `gzip(data, libdeflate)`, reusing a cached result when the
+    /// exact same payload was already compressed with the same codec.
+    pub fn compress(&self, data: &[u8], libdeflate: bool) -> Vec<u8> {
+        if data.len() > MEMO_MAX_INPUT {
+            return gzip(data, libdeflate);
+        }
+        let hash = xxh3_128(data);
+        let seen_idx = ((hash >> 64) as usize) & (SEEN_SLOTS - 1);
+        let tag = (((hash as u32) << 1) | (libdeflate as u32)).max(1);
+        if self.seen[seen_idx].load(Relaxed) != tag {
+            self.seen[seen_idx].store(tag, Relaxed);
+            return gzip(data, libdeflate);
+        }
+
+        let shard_idx = (hash as usize) & (MEMO_SHARDS - 1);
+        let slot_idx = ((hash >> 6) as usize) & (MEMO_SLOTS - 1);
+
+        if let Ok(shard) = self.shards[shard_idx].lock()
+            && let Some(entry) = &shard.slots[slot_idx]
+            && entry.hash == hash
+            && entry.libdeflate == libdeflate
+            && entry.raw.as_ref() == data
+        {
+            return entry.gz.to_vec();
+        }
+
+        let gz = gzip(data, libdeflate);
+        let entry_bytes = data.len() + gz.len();
+        if entry_bytes <= MEMO_MAX_SHARD_BYTES
+            && let Ok(mut shard) = self.shards[shard_idx].lock()
+        {
+            if let Some(old) = shard.slots[slot_idx].take() {
+                shard.bytes = shard.bytes.saturating_sub(old.bytes());
+            }
+            if shard.bytes + entry_bytes <= MEMO_MAX_SHARD_BYTES {
+                shard.bytes += entry_bytes;
+                shard.slots[slot_idx] = Some(MemoEntry {
+                    hash,
+                    libdeflate,
+                    raw: data.into(),
+                    gz: gz.as_slice().into(),
+                });
+            }
+        }
+        gz
+    }
 }
 
 /// The most bytes zlib makes from `n` bytes at tippecanoe's settings:
@@ -211,6 +324,20 @@ mod tests {
         let mut g = Gzip::new();
         for data in samples() {
             assert!(g.compress(&data, false).len() <= zlib_bound(data.len()));
+        }
+    }
+
+    #[test]
+    fn gzip_memo_matches_uncached_for_both_codecs() {
+        let memo = GzipMemo::new();
+        for data in samples() {
+            for libdeflate in [false, true] {
+                let want = gzip(&data, libdeflate);
+                // 1st call warms `seen`, 2nd inserts, 3rd hits cache.
+                assert_eq!(memo.compress(&data, libdeflate), want);
+                assert_eq!(memo.compress(&data, libdeflate), want);
+                assert_eq!(memo.compress(&data, libdeflate), want);
+            }
         }
     }
 }

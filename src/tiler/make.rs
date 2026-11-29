@@ -1910,6 +1910,17 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             }
         }
 
+        // Count of features that reached collection before simplification and
+        // coalescing, extrapolated across skipped features. When
+        // `too_many_features` or `too_many_bytes` cut collection short, using
+        // only the post-cleanup count can drop below the limit and stall
+        // threshold retries (felt/tippecanoe#378).
+        let mut collected_feature_count =
+            lead_features_count + other_multiplier_cluster_features_count;
+        if kept > 0 {
+            collected_feature_count = collected_feature_count.wrapping_mul(skipped + kept) / kept;
+        }
+
         // Under `--fast`, skip full LayerEnc building, MVT encoding, and gzip
         // when the tile already exceeds the feature limit or a cheap two-point
         // marginal sample shows the compressed size is well above the byte limit.
@@ -1928,6 +1939,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             if kept > 0 {
                 adj_fc = adj_fc.wrapping_mul(skipped + kept) / kept;
                 adj_nonempty = adj_nonempty.wrapping_mul(skipped + kept) / kept;
+            }
+            if too_many_features && collected_feature_count > adj_fc {
+                adj_fc = collected_feature_count;
             }
 
             let over_count =
@@ -2196,6 +2210,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
         if kept > 0 {
             adjusted_feature_count = adjusted_feature_count.wrapping_mul(skipped + kept) / kept;
         }
+        if too_many_features && collected_feature_count > adjusted_feature_count {
+            adjusted_feature_count = collected_feature_count;
+        }
 
         if adjusted_feature_count > 0 && !tile_is_empty {
             if too_many_features
@@ -2338,6 +2355,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             let mut adjusted_tile_size = compressed.len() as u64;
             if kept > 0 {
                 adjusted_tile_size = adjusted_tile_size.wrapping_mul(kept + skipped) / kept;
+            }
+            if too_many_bytes && collected_feature_count > adjusted_tile_size {
+                adjusted_tile_size = collected_feature_count;
             }
 
             if !fits_anyway

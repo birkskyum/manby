@@ -507,12 +507,12 @@ impl Cursor<'_> {
     }
 }
 
-/// A feature that survived reading: a candidate for the tile, in 16 bytes.
+/// A feature that survived reading: a candidate for the tile.
 #[derive(Clone, Copy, Debug)]
 pub struct Cand {
     pub fi: u32,
     pub dropped: i32,
-    pub geom_start: u32,
+    pub geom_start: u64,
     pub geom_len: u32,
 }
 
@@ -882,7 +882,7 @@ pub fn read_tile(
     } else {
         let mut children: Vec<TileInput> = Vec::new();
         for mut c in chunks {
-            let goff = out.geom.len() as u32;
+            let goff = out.geom.len() as u64;
             let eoff = out.edges.len() as u32;
             let aoff = out.attr_lists.len() as u32;
             for cand in c.cands.iter_mut() {
@@ -1146,18 +1146,21 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
         minzoom_feature_pending: false,
     };
 
-    // room for every feature and vertex, so that nothing grows by copying
-    let (features, vertices) = match &source {
-        Source::Root(r, vertices) => (r.len(), *vertices),
-        Source::Runs(layout, r) => layout.runs[r.clone()].iter().fold((0, 0), |(f, v), run| {
-            (f + run.count as usize, v + run.vertices as usize)
-        }),
-    };
-    out.cands.reserve(features);
-    if gaps {
-        out.gaps.reserve(features);
+    // room for every feature and vertex, so that nothing grows by copying;
+    // below minzoom no candidates are kept, only children are written.
+    if z >= o.minzoom {
+        let (features, vertices) = match &source {
+            Source::Root(r, vertices) => (r.len(), *vertices),
+            Source::Runs(layout, r) => layout.runs[r.clone()].iter().fold((0, 0), |(f, v), run| {
+                (f + run.count as usize, v + run.vertices as usize)
+            }),
+        };
+        out.cands.reserve(features);
+        if gaps {
+            out.gaps.reserve(features);
+        }
+        out.geom.reserve(features, vertices);
     }
-    out.geom.reserve(features, vertices);
 
     let (mut root, mut cursor) = match source {
         Source::Root(r, _) => (Some(r), None),
@@ -1298,7 +1301,7 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
             }
         }
 
-        let geom_start = out.geom.len() as u32;
+        let geom_start = out.geom.len() as u64;
         out.geom.extend(&geometry);
         let edge_start = out.edges.len() as u32;
         out.edges.extend_from_slice(&edge_nodes);

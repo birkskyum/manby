@@ -79,12 +79,9 @@ struct Unit {
     reader: u16,
 }
 
-/// A chunk that the unit's parse confirmed, with where it sits.
+/// A chunk confirmed in input order.
 struct Accepted {
     chunk: Chunk,
-    unit: usize,
-    /// Lines of the unit before the chunk, for numbering its messages.
-    line_offset: i32,
 }
 
 /// The name tippecanoe gives a layer from its file name.
@@ -255,8 +252,402 @@ fn parse_range(
     chunk
 }
 
-/// Parses the units of one input in parallel and confirms the chunks in the
-/// order of each unit's own parse.
+/// Streams confirmed chunks of one GeoJSON input into [`Parts`], reducing
+/// `-zg` terms and attribute stats as each chunk arrives and reporting
+/// messages in input order.
+struct UnitConsumer<'a> {
+    parts: &'a mut Parts,
+    units: &'a [Unit],
+    max_samples: usize,
+    reading_name: &'a str,
+    stderr: &'a mut Vec<u8>,
+    once: &'a mut HashSet<&'static str>,
+    rank_in_unit: Vec<i64>,
+    unit_sums: Vec<(f64, f64)>,
+    read_now: i64,
+    /// Pending output for a speculative parallel `FeatureCollection` attempt,
+    /// committed only if every slice and seam validates cleanly.
+    staged_messages: Option<Vec<(i32, Message)>>,
+    staged_stats: BTreeMap<String, BTreeMap<String, Stat>>,
+}
+
+struct Checkpoint {
+    chunks: usize,
+    dist_sum: f64,
+    dist_count: usize,
+    area_sum: f64,
+    read_now: i64,
+    unit: usize,
+    rank: i64,
+}
+
+impl<'a> UnitConsumer<'a> {
+    fn new(
+        parts: &'a mut Parts,
+        units: &'a [Unit],
+        max_samples: usize,
+        reading_name: &'a str,
+        stderr: &'a mut Vec<u8>,
+        once: &'a mut HashSet<&'static str>,
+    ) -> UnitConsumer<'a> {
+        let n = units.len();
+        UnitConsumer {
+            parts,
+            units,
+            max_samples,
+            reading_name,
+            stderr,
+            once,
+            rank_in_unit: vec![0; n],
+            unit_sums: vec![(0.0, 0.0); n],
+            read_now: 0,
+            staged_messages: None,
+            staged_stats: BTreeMap::new(),
+        }
+    }
+
+    fn begin_speculative(&mut self, u: usize) -> Checkpoint {
+        debug_assert!(self.staged_messages.is_none());
+        self.staged_messages = Some(Vec::new());
+        self.staged_stats.clear();
+        Checkpoint {
+            chunks: self.parts.chunks.len(),
+            dist_sum: self.parts.dist_sum,
+            dist_count: self.parts.dist_count,
+            area_sum: self.parts.area_sum,
+            read_now: self.read_now,
+            unit: u,
+            rank: self.rank_in_unit[u],
+        }
+    }
+
+    fn commit_speculative(&mut self, extra_messages: &[Message]) {
+        if let Some(msgs) = self.staged_messages.take() {
+            for (line_offset, m) in msgs {
+                print_messages(
+                    self.stderr,
+                    self.reading_name,
+                    std::slice::from_ref(&m),
+                    line_offset,
+                    self.once,
+                );
+            }
+        }
+        print_messages(self.stderr, self.reading_name, extra_messages, 0, self.once);
+        flush(self.stderr);
+        for (layer, stats) in std::mem::take(&mut self.staged_stats) {
+            let into = self.parts.stats.entry(layer).or_default();
+            for (k, st) in stats {
+                match into.get_mut(&k) {
+                    Some(have) => have.merge(st, self.max_samples),
+                    None => {
+                        into.insert(k, st);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rollback_speculative(&mut self, cp: Checkpoint) {
+        self.staged_messages = None;
+        self.staged_stats.clear();
+        self.parts.chunks.truncate(cp.chunks);
+        self.parts.seq_base.truncate(cp.chunks);
+        self.parts.segment.truncate(cp.chunks);
+        self.parts.dist_sum = cp.dist_sum;
+        self.parts.dist_count = cp.dist_count;
+        self.parts.area_sum = cp.area_sum;
+        self.read_now = cp.read_now;
+        self.rank_in_unit[cp.unit] = cp.rank;
+    }
+
+    fn push(&mut self, u: usize, mut chunk: Chunk, line_offset: i32) -> crate::Result<()> {
+        if let Some(staged) = self.staged_messages.as_mut() {
+            for m in std::mem::take(&mut chunk.messages) {
+                staged.push((line_offset, m));
+            }
+        } else {
+            print_messages(
+                self.stderr,
+                self.reading_name,
+                &chunk.messages,
+                line_offset,
+                self.once,
+            );
+            if let Some((code, p)) = &chunk.fatal {
+                let mut m = Vec::new();
+                write_parts(&mut m, self.reading_name, p, line_offset);
+                if m.last() == Some(&b'\n') {
+                    m.pop();
+                }
+                flush(self.stderr);
+                return Err(Error::new(*code, String::from_utf8_lossy(&m)));
+            }
+            if let Some(e) = &chunk.error {
+                write_parts(self.stderr, self.reading_name, &e.parts, line_offset);
+            }
+            flush(self.stderr);
+        }
+
+        chunk.finish();
+        let unit = &self.units[u];
+        let n = chunk.features.len() as i64;
+        self.parts
+            .seq_base
+            .push(unit.seq_base + self.rank_in_unit[u]);
+        self.parts.segment.push(unit.reader);
+        self.rank_in_unit[u] += n;
+        self.read_now += n;
+
+        self.parts.dist_count += chunk.dist_count;
+        if unit.segment {
+            let s = &mut self.unit_sums[u];
+            for t in &chunk.dist_terms {
+                s.0 += t;
+            }
+            for t in &chunk.area_terms {
+                s.1 += t;
+            }
+        } else {
+            for t in &chunk.dist_terms {
+                self.parts.dist_sum += t;
+            }
+            for t in &chunk.area_terms {
+                self.parts.area_sum += t;
+            }
+        }
+        // the sums are all they were for
+        chunk.dist_terms = Buf::new();
+        chunk.area_terms = Buf::new();
+
+        if self.staged_messages.is_some() {
+            for l in chunk.layers.iter_mut() {
+                if l.stats.is_empty() {
+                    continue;
+                }
+                let into = self.staged_stats.entry(l.name.clone()).or_default();
+                for (k, st) in std::mem::take(&mut l.stats) {
+                    match into.get_mut(&k) {
+                        Some(have) => have.merge(st, self.max_samples),
+                        None => {
+                            into.insert(k, st);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.parts.take_stats(&mut chunk, self.max_samples);
+        }
+
+        self.parts.chunks.push(Accepted { chunk });
+        Ok(())
+    }
+
+    fn finish(self) -> i64 {
+        // tippecanoe adds each segment's sums once the segments are joined, in
+        // segment order, including the segments that found nothing.
+        for (u, unit) in self.units.iter().enumerate() {
+            if unit.segment {
+                self.parts.dist_sum += self.unit_sums[u].0;
+                self.parts.area_sum += self.unit_sums[u].1;
+            }
+        }
+        flush(self.stderr);
+        self.read_now
+    }
+}
+
+enum FcAttempt {
+    /// Input is not a multi-chunk `FeatureCollection`.
+    NotFc,
+    /// Entire `FeatureCollection` was parsed in parallel waves and committed.
+    Done,
+    /// Input is a `FeatureCollection`, but parallel slicing rolled back (e.g.
+    /// multi-line features or syntax error); stream it serially instead.
+    Fallback,
+}
+
+/// Tries to parse a single `FeatureCollection` unit in parallel waves by
+/// splitting its `"features": [...]` array body on newlines.
+#[allow(clippy::too_many_arguments)]
+fn try_read_feature_collection(
+    data: &[u8],
+    mapped: bool,
+    u: usize,
+    unit: &Unit,
+    target: usize,
+    reading: &geojson::Reading<'_>,
+    layers: &[String],
+    threads: usize,
+    show_progress: bool,
+    total: usize,
+    done_bytes: &AtomicUsize,
+    progress: &PhaseProgress,
+    consumer: &mut UnitConsumer<'_>,
+) -> crate::Result<FcAttempt> {
+    let Some(fc) = geojson::find_feature_collection(&data[unit.start..unit.end], reading) else {
+        return Ok(FcAttempt::NotFc);
+    };
+    let body = Unit {
+        start: unit.start + fc.array_start,
+        end: unit.start + fc.array_end,
+        ..*unit
+    };
+    if body.end.saturating_sub(body.start) <= target {
+        return Ok(FcAttempt::NotFc);
+    }
+    let fc_ranges = split_unit(data, &body, b'\n', target);
+    if fc_ranges.len() <= 1 {
+        return Ok(FcAttempt::Fallback);
+    }
+
+    let cp = consumer.begin_speculative(u);
+    let done_before = done_bytes.load(Ordering::Relaxed);
+    let wave_size = (threads * 2).max(8);
+
+    let mut expecting_item = true;
+    let mut any_item = false;
+    let mut found_features: i64 = 0;
+    let mut line_offset = count_lines(&data[unit.start..body.start]);
+    let mut first_slice = true;
+    let mut failed = false;
+
+    for wave in fc_ranges.chunks(wave_size) {
+        let parsed: Vec<(Chunk, geojson::ArraySliceResult, i32)> = wave
+            .par_iter()
+            .enumerate()
+            .map(|(wi, &r)| {
+                let mut chunk = Chunk::new(layers);
+                let init_hashes = if first_slice && wi == 0 {
+                    fc.header_hashes
+                } else {
+                    0
+                };
+                let res = crate::buf::on_heap(|| {
+                    geojson::parse_array_slice(&data[r.0..r.1], reading, &mut chunk, 0, init_hashes)
+                });
+                chunk.finish();
+                crate::buf::relieve();
+                let lines = count_lines(&data[r.0..r.1]);
+                if mapped {
+                    crate::mem::release_mapped(&data[r.0..r.1]);
+                }
+                if show_progress {
+                    let done = done_bytes.fetch_add(r.1 - r.0, Ordering::Relaxed) + (r.1 - r.0);
+                    progress.percent("Reading", done as f64 / total as f64);
+                }
+                (chunk, res, lines)
+            })
+            .collect();
+
+        for (chunk, res, lines) in parsed {
+            if chunk.error.is_some()
+                || chunk.cut_short
+                || chunk.fatal.is_some()
+                || chunk.bare_before_feature
+            {
+                failed = true;
+                break;
+            }
+            if found_features == 0 && chunk.found_features == 0 && chunk.found_hashes > 0 {
+                // Non-feature hashes before the first Feature could interact
+                // with the 50-object warning across slices; fall back to serial.
+                failed = true;
+                break;
+            }
+            if res.leading_comma {
+                if expecting_item {
+                    failed = true;
+                    break;
+                }
+                expecting_item = true;
+            }
+            if res.items > 0 {
+                if !expecting_item {
+                    failed = true;
+                    break;
+                }
+                any_item = true;
+                expecting_item = res.trailing_comma;
+            }
+            found_features += chunk.found_features;
+            consumer.push(u, chunk, line_offset)?;
+            line_offset += lines;
+            first_slice = false;
+        }
+        if failed {
+            break;
+        }
+    }
+
+    if !failed && any_item && expecting_item {
+        // Dangling trailing comma before `]`: fall back for tippecanoe's exact error.
+        failed = true;
+    }
+
+    if failed {
+        consumer.rollback_speculative(cp);
+        done_bytes.store(done_before, Ordering::Relaxed);
+        return Ok(FcAttempt::Fallback);
+    }
+
+    if mapped {
+        crate::mem::release_mapped(&data[unit.start..body.start]);
+        crate::mem::release_mapped(&data[body.end..unit.end]);
+    }
+    consumer.commit_speculative(&fc.crs_messages);
+    Ok(FcAttempt::Done)
+}
+
+/// Parses a range serially while flushing bounded finished chunks to `consumer`.
+#[allow(clippy::too_many_arguments)]
+fn stream_serial_range(
+    data: &[u8],
+    mapped: bool,
+    u: usize,
+    range: (usize, usize),
+    line_offset: i32,
+    found_features: i64,
+    flush_bytes: usize,
+    reading: &geojson::Reading<'_>,
+    layers: &[String],
+    show_progress: bool,
+    total: usize,
+    done_bytes: &AtomicUsize,
+    progress: &PhaseProgress,
+    consumer: &mut UnitConsumer<'_>,
+) -> crate::Result<()> {
+    let mut fatal: Option<Error> = None;
+    geojson::parse_streaming(
+        &data[range.0..range.1],
+        reading,
+        layers,
+        found_features,
+        mapped,
+        flush_bytes,
+        |bytes| {
+            if show_progress {
+                let done = done_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                progress.percent("Reading", done as f64 / total as f64);
+            }
+        },
+        |chunk| {
+            let ends = chunk.error.is_some() || chunk.fatal.is_some();
+            if let Err(e) = consumer.push(u, chunk, line_offset) {
+                fatal = Some(e);
+                return false;
+            }
+            !ends
+        },
+    );
+    if let Some(e) = fatal {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Parses the units of one input in parallel waves and streams confirmed chunks
+/// into `consumer` in the order of each unit's own parse.
 #[allow(clippy::too_many_arguments)]
 fn read_units(
     data: &[u8],
@@ -267,7 +658,8 @@ fn read_units(
     layers: &[String],
     threads: usize,
     progress: &PhaseProgress,
-) -> Vec<Accepted> {
+    consumer: &mut UnitConsumer<'_>,
+) -> crate::Result<()> {
     let total: usize = units.iter().map(|u| u.end - u.start).sum();
     let max_chunk = (reading.cfg.o.memory_budget() / (threads * 16).max(1) as u64)
         .clamp(1 << 18, 1 << 24) as usize;
@@ -275,6 +667,64 @@ fn read_units(
         0 => (total / (threads * 8).max(1)).clamp(1 << 18, max_chunk),
         n => n,
     };
+
+    let show_progress = progress.enabled() && total >= (1 << 20);
+    let done_bytes = AtomicUsize::new(0);
+
+    // Fast path for a non-`-P` GeoJSON `FeatureCollection` with newline-delimited
+    // features (such as `osmium export` or `ogr2ogr` output): parse the array
+    // body in parallel waves instead of falling back to a single-threaded parse.
+    if units.len() == 1
+        && !units[0].segment
+        && sep == b'\n'
+        && units[0].end - units[0].start > target
+    {
+        match try_read_feature_collection(
+            data,
+            mapped,
+            0,
+            &units[0],
+            target,
+            reading,
+            layers,
+            threads,
+            show_progress,
+            total,
+            &done_bytes,
+            progress,
+            consumer,
+        )? {
+            FcAttempt::Done => {
+                if show_progress {
+                    progress.finish();
+                }
+                return Ok(());
+            }
+            FcAttempt::Fallback => {
+                stream_serial_range(
+                    data,
+                    mapped,
+                    0,
+                    (units[0].start, units[0].end),
+                    0,
+                    0,
+                    target,
+                    reading,
+                    layers,
+                    show_progress,
+                    total,
+                    &done_bytes,
+                    progress,
+                    consumer,
+                )?;
+                if show_progress {
+                    progress.finish();
+                }
+                return Ok(());
+            }
+            FcAttempt::NotFc => {}
+        }
+    }
 
     let ranges: Vec<(usize, (usize, usize))> = units
         .iter()
@@ -286,82 +736,106 @@ fn read_units(
         })
         .collect();
 
-    let show_progress = progress.enabled() && total >= (1 << 20) && ranges.len() > 1;
-    let done_bytes = AtomicUsize::new(0);
+    let show_progress = show_progress && ranges.len() > 1;
+    let wave_size = (threads * 2).max(8);
 
-    // the lines of each range are counted while its pages are at hand
-    let chunks: Vec<(Chunk, i32)> = ranges
-        .par_iter()
-        .map(|&(_, r)| {
-            let chunk = parse_range(data, r, reading, layers, 0);
-            let lines = count_lines(&data[r.0..r.1]);
-            if mapped {
-                crate::mem::release_mapped(&data[r.0..r.1]);
+    let mut found_features = vec![0i64; units.len()];
+    let mut line_offset = vec![0i32; units.len()];
+    let mut stopped = vec![false; units.len()];
+
+    let mut idx = 0usize;
+    while idx < ranges.len() {
+        // Gather the next wave of ranges belonging to units that have not stopped.
+        let mut wave_indices: Vec<usize> = Vec::with_capacity(wave_size);
+        while idx < ranges.len() && wave_indices.len() < wave_size {
+            if !stopped[ranges[idx].0] {
+                wave_indices.push(idx);
             }
-            if show_progress {
-                let done = done_bytes.fetch_add(r.1 - r.0, Ordering::Relaxed) + (r.1 - r.0);
-                progress.percent("Reading", done as f64 / total as f64);
-            }
-            (chunk, lines)
-        })
-        .collect();
-    if show_progress {
-        progress.finish();
-    }
+            idx += 1;
+        }
+        if wave_indices.is_empty() {
+            break;
+        }
 
-    let mut accepted = Vec::new();
-    let mut chunks = chunks.into_iter();
-    let mut i = 0;
-    while i < ranges.len() {
-        let u = ranges[i].0;
-        let unit = &units[u];
-        let mut found_features: i64 = 0;
-        let mut line_offset: i32 = 0;
-        let mut stopped = false;
+        // the lines of each range are counted while its pages are at hand
+        let parsed: Vec<(Chunk, i32)> = wave_indices
+            .par_iter()
+            .map(|&ri| {
+                let r = ranges[ri].1;
+                let chunk = parse_range(data, r, reading, layers, 0);
+                let lines = count_lines(&data[r.0..r.1]);
+                if mapped {
+                    crate::mem::release_mapped(&data[r.0..r.1]);
+                }
+                if show_progress {
+                    let done = done_bytes.fetch_add(r.1 - r.0, Ordering::Relaxed) + (r.1 - r.0);
+                    progress.percent("Reading", done as f64 / total as f64);
+                }
+                (chunk, lines)
+            })
+            .collect();
 
-        while i < ranges.len() && ranges[i].0 == u {
-            let range = ranges[i].1;
-            let (mut chunk, lines) = chunks.next().unwrap();
-            i += 1;
-            if stopped {
+        let mut parsed_iter = parsed.into_iter();
+        for &ri in &wave_indices {
+            let (mut chunk, lines) = parsed_iter.next().unwrap();
+            let (u, range) = ranges[ri];
+            if stopped[u] {
                 continue;
             }
+            let unit = &units[u];
+            let last = ri + 1 == ranges.len() || ranges[ri + 1].0 != u;
 
-            let last = i == ranges.len() || ranges[i].0 != u;
-            if chunk.bare_before_feature && found_features > 0 {
-                chunk = parse_range(data, range, reading, layers, found_features);
+            if chunk.bare_before_feature && found_features[u] > 0 {
+                chunk = parse_range(data, range, reading, layers, found_features[u]);
             }
             let unclean = chunk.error.is_some() && (chunk.cut_short || chunk.error_at_end);
             if !last && unclean {
-                // The unit's parse reads on into the next range, so read the
-                // rest of the unit as one range.
+                // Drop this chunk and any remaining pre-parsed chunks for this
+                // unit before streaming the rest serially.
+                drop(chunk);
                 let rest = (range.0, unit.end);
-                let chunk = parse_range(data, rest, reading, layers, found_features);
-                accepted.push(Accepted {
-                    chunk,
-                    unit: u,
-                    line_offset,
-                });
-                stopped = true;
+                // Rewind progress by the range we are about to re-parse so
+                // streaming progress stays accurate.
+                if show_progress {
+                    let sub = range.1 - range.0;
+                    let cur = done_bytes.load(Ordering::Relaxed);
+                    done_bytes.store(cur.saturating_sub(sub), Ordering::Relaxed);
+                }
+                stream_serial_range(
+                    data,
+                    mapped,
+                    u,
+                    rest,
+                    line_offset[u],
+                    found_features[u],
+                    target,
+                    reading,
+                    layers,
+                    show_progress,
+                    total,
+                    &done_bytes,
+                    progress,
+                    consumer,
+                )?;
+                stopped[u] = true;
                 continue;
             }
 
-            found_features += chunk.found_features;
+            found_features[u] += chunk.found_features;
             let ends = chunk.error.is_some() || chunk.fatal.is_some();
-            accepted.push(Accepted {
-                chunk,
-                unit: u,
-                line_offset,
-            });
-            line_offset += lines;
+            consumer.push(u, chunk, line_offset[u])?;
+            line_offset[u] += lines;
             if ends {
                 // tippecanoe stops reading this unit at its error.
-                stopped = true;
+                stopped[u] = true;
             }
         }
     }
 
-    accepted
+    if show_progress {
+        progress.finish();
+    }
+    Ok(())
 }
 
 /// Everything read so far, before it is merged into the store.
@@ -396,64 +870,6 @@ impl Parts {
                     }
                 }
             }
-        }
-    }
-}
-
-/// Adds the accepted chunks of one input to `parts`, numbering their features
-/// as tippecanoe does and adding up the `-zg` sums in tippecanoe's order.
-fn add_chunks(
-    parts: &mut Parts,
-    units: &[Unit],
-    chunks: Vec<Accepted>,
-    unit_offset: usize,
-    max_samples: usize,
-) {
-    let mut rank_in_unit: Vec<i64> = vec![0; units.len()];
-    let mut unit_sums: Vec<(f64, f64)> = vec![(0.0, 0.0); units.len()];
-    let mut segment_units: Vec<usize> = Vec::new();
-
-    for mut a in chunks {
-        a.chunk.finish();
-        let u = a.unit - unit_offset;
-        let unit = &units[u];
-        parts.seq_base.push(unit.seq_base + rank_in_unit[u]);
-        parts.segment.push(unit.reader);
-        rank_in_unit[u] += a.chunk.features.len() as i64;
-
-        parts.dist_count += a.chunk.dist_count;
-        if unit.segment {
-            let s = &mut unit_sums[u];
-            for t in &a.chunk.dist_terms {
-                s.0 += t;
-            }
-            for t in &a.chunk.area_terms {
-                s.1 += t;
-            }
-            if segment_units.last() != Some(&u) {
-                segment_units.push(u);
-            }
-        } else {
-            for t in &a.chunk.dist_terms {
-                parts.dist_sum += t;
-            }
-            for t in &a.chunk.area_terms {
-                parts.area_sum += t;
-            }
-        }
-        // the sums are all they were for
-        a.chunk.dist_terms = Buf::new();
-        a.chunk.area_terms = Buf::new();
-        parts.take_stats(&mut a.chunk, max_samples);
-        parts.chunks.push(Accepted { unit: a.unit, ..a });
-    }
-
-    // tippecanoe adds each segment's sums once the segments are joined, in
-    // segment order, including the segments that found nothing.
-    for (u, unit) in units.iter().enumerate() {
-        if unit.segment {
-            parts.dist_sum += unit_sums[u].0;
-            parts.area_sum += unit_sums[u].1;
         }
     }
 }
@@ -557,7 +973,6 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
     };
     let mut once: HashSet<&'static str> = HashSet::new();
     let mut overall_offset: i64 = 0;
-    let mut unit_count = 0;
 
     for source in 0..sources.len() {
         let src = &sources[source];
@@ -773,11 +1188,7 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
             let n = chunk.features.len() as i64;
             parts.seq_base.push(overall_offset);
             parts.segment.push(0);
-            parts.chunks.push(Accepted {
-                chunk,
-                unit: usize::MAX,
-                line_offset: 0,
-            });
+            parts.chunks.push(Accepted { chunk });
             overall_offset += n;
             continue;
         }
@@ -866,7 +1277,20 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
 
         let mapped = matches!(data, Data::Map(_));
         let progress = PhaseProgress::from_options(options);
-        let accepted = read_units(
+        let serial_end = if units.len() == 1 && !units[0].segment {
+            Some(units[0].seq_base)
+        } else {
+            None
+        };
+        let mut consumer = UnitConsumer::new(
+            &mut parts,
+            &units,
+            options.max_tilestats_sample_values,
+            &reading_name,
+            &mut stderr,
+            &mut once,
+        );
+        read_units(
             &data,
             mapped,
             &units,
@@ -875,59 +1299,10 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
             &layer_names,
             threads,
             &progress,
-        );
+            &mut consumer,
+        )?;
         progress.finish();
-
-        // Messages in the order of the input, and the first fatal error.
-        let mut fatal = None;
-        for a in &accepted {
-            print_messages(
-                &mut stderr,
-                &reading_name,
-                &a.chunk.messages,
-                a.line_offset,
-                &mut once,
-            );
-            if let Some((code, p)) = &a.chunk.fatal {
-                let mut m = Vec::new();
-                write_parts(&mut m, &reading_name, p, a.line_offset);
-                if m.last() == Some(&b'\n') {
-                    m.pop();
-                }
-                fatal = Some(Error::new(*code, String::from_utf8_lossy(&m)));
-                break;
-            }
-            if let Some(e) = &a.chunk.error {
-                write_parts(&mut stderr, &reading_name, &e.parts, a.line_offset);
-            }
-        }
-        flush(&mut stderr);
-        if let Some(e) = fatal {
-            return Err(e);
-        }
-
-        let serial_end = if units.len() == 1 && !units[0].segment {
-            Some(units[0].seq_base)
-        } else {
-            None
-        };
-        let base = unit_count;
-        let accepted: Vec<Accepted> = accepted
-            .into_iter()
-            .map(|a| Accepted {
-                unit: a.unit + base,
-                ..a
-            })
-            .collect();
-        let read_now: i64 = accepted.iter().map(|a| a.chunk.features.len() as i64).sum();
-        add_chunks(
-            &mut parts,
-            &units,
-            accepted,
-            base,
-            options.max_tilestats_sample_values,
-        );
-        unit_count += units.len();
+        let read_now = consumer.finish();
 
         if let Some(start) = serial_end {
             overall_offset = start + read_now;
@@ -946,18 +1321,11 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
     }
 
     if let Some(setup) = &cfg.h3 {
-        add_hexagons(
-            &mut parts,
-            &cfg,
-            setup,
-            &layer_names,
-            unit_count,
-            overall_offset,
-        )?;
+        add_hexagons(&mut parts, &cfg, setup, &layer_names, overall_offset)?;
     }
 
     if cfg.supercluster {
-        add_superclusters(&mut parts, &cfg, &layer_names, unit_count, overall_offset);
+        add_superclusters(&mut parts, &cfg, &layer_names, overall_offset);
     }
 
     let total_features: usize = parts.chunks.iter().map(|a| a.chunk.features.len()).sum();
@@ -974,13 +1342,7 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
 /// Supercluster clusters them. Each point shows on its own from the zoom
 /// after the one where it was last clustered, and the clusters go in as one
 /// more chunk, after every input's features.
-fn add_superclusters(
-    parts: &mut Parts,
-    cfg: &Config<'_>,
-    layer_names: &[String],
-    unit: usize,
-    seq: i64,
-) {
+fn add_superclusters(parts: &mut Parts, cfg: &Config<'_>, layer_names: &[String], seq: i64) {
     let o = cfg.o;
     let settings = supercluster::Settings {
         radius: o.supercluster_radius,
@@ -1034,11 +1396,7 @@ fn add_superclusters(
     }
     parts.seq_base.push(seq);
     parts.segment.push(0);
-    parts.chunks.push(Accepted {
-        chunk,
-        unit,
-        line_offset: 0,
-    });
+    parts.chunks.push(Accepted { chunk });
 }
 
 /// `--h3`: the hexagons of the points that the chunks counted, as one more
@@ -1048,7 +1406,6 @@ fn add_hexagons(
     cfg: &Config<'_>,
     setup: &h3::Setup,
     layer_names: &[String],
-    unit: usize,
     seq: i64,
 ) -> crate::Result<()> {
     let bins: Vec<h3::Bins> = parts
@@ -1098,11 +1455,7 @@ fn add_hexagons(
     }
     parts.seq_base.push(seq);
     parts.segment.push(0);
-    parts.chunks.push(Accepted {
-        chunk,
-        unit,
-        line_offset: 0,
-    });
+    parts.chunks.push(Accepted { chunk });
     Ok(())
 }
 
@@ -1399,11 +1752,7 @@ fn read_batched(
         parts.seq_base.push(bases[k0]);
         parts.segment.push(s as u16);
         parts.take_stats(&mut rd.chunk, max_samples);
-        parts.chunks.push(Accepted {
-            chunk: rd.chunk,
-            unit: usize::MAX,
-            line_offset: 0,
-        });
+        parts.chunks.push(Accepted { chunk: rd.chunk });
     }
     crate::buf::relieve();
     Ok(())
@@ -1693,11 +2042,7 @@ fn read_geobuf(
             flush(stderr);
             return Err(e);
         }
-        parts.chunks.push(Accepted {
-            chunk,
-            unit: usize::MAX,
-            line_offset: 0,
-        });
+        parts.chunks.push(Accepted { chunk });
     }
     flush(stderr);
     Ok(())

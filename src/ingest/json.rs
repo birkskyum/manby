@@ -320,6 +320,11 @@ pub struct Parser<'a> {
     pub doc: Doc<'a>,
     stack: Vec<Frame>,
     numbuf: Vec<u8>,
+    /// True when parsing a slice from the inside of a `FeatureCollection`'s
+    /// `"features": [...]` array without the surrounding `[` and `]`.
+    in_virtual_array: bool,
+    /// Number of direct elements read inside the virtual array.
+    virtual_items: usize,
 }
 
 #[inline]
@@ -337,7 +342,31 @@ impl<'a> Parser<'a> {
             doc: Doc::new(input),
             stack: Vec::new(),
             numbuf: Vec::new(),
+            in_virtual_array: false,
+            virtual_items: 0,
         }
+    }
+
+    /// Creates a parser positioned inside a virtual `Kind::Array` for a byte
+    /// slice taken from the body of a `FeatureCollection`'s `"features"` array.
+    /// Returns the parser and whether the slice began with a leading comma.
+    pub fn new_in_array(input: &'a [u8]) -> (Parser<'a>, bool) {
+        let mut p = Parser::new(input);
+        p.skip_ws();
+        let leading_comma = if p.peek() == b',' as i32 {
+            p.read();
+            true
+        } else {
+            false
+        };
+        p.open_container(Kind::Array, Expect::Item);
+        p.in_virtual_array = true;
+        (p, leading_comma)
+    }
+
+    /// Current byte offset in the parser's input slice.
+    pub fn pos(&self) -> usize {
+        self.pos
     }
 
     /// Whether the parser has used up its input.
@@ -345,9 +374,101 @@ impl<'a> Parser<'a> {
         self.pos >= self.input.len()
     }
 
-    /// Whether any container is still open.
+    /// Whether any container is still open (excluding the virtual array wrapper).
     pub fn in_container(&self) -> bool {
-        !self.stack.is_empty()
+        if self.in_virtual_array {
+            self.stack.len() > 1
+        } else {
+            !self.stack.is_empty()
+        }
+    }
+
+    /// For a virtual-array parser that reached EOF cleanly, returns
+    /// `(items_read, ended_with_trailing_comma)`.
+    pub fn array_slice_end(&self) -> (usize, bool) {
+        let trailing_comma = self.in_virtual_array
+            && self.stack.len() == 1
+            && self.virtual_items > 0
+            && self.stack[0].expect == Expect::Item;
+        (self.virtual_items, trailing_comma)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&c) = self.input.get(self.pos) {
+            match c {
+                b' ' | b'\t' | b'\r' | 0x1E => self.pos += 1,
+                b'\n' => {
+                    self.pos += 1;
+                    self.line += 1;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Scans the prefix of a GeoJSON input for the start of a top-level
+    /// object's `"features": [` array. Returns `(array_start_offset, header_hashes)`
+    /// where `array_start_offset` is immediately after `[`, or `None` if the
+    /// prefix is not a plain `FeatureCollection` header (or contains features
+    /// or bare geometries before `"features"`).
+    pub fn scan_fc_header(
+        head: &'a [u8],
+        is_special_hash: impl Fn(Ref<'_, '_>) -> bool,
+    ) -> Option<(usize, i64)> {
+        let mut p = Parser::new(head);
+        p.skip_ws();
+        if p.input.get(p.pos..p.pos + 3) == Some(&[0xEF, 0xBB, 0xBF]) {
+            p.pos += 3;
+            p.skip_ws();
+        }
+        if p.read() != b'{' as i32 {
+            return None;
+        }
+        p.open_container(Kind::Hash, Expect::Key)?;
+        let mut header_hashes: i64 = 0;
+
+        while p.stack.len() == 1 {
+            p.skip_ws();
+            if p.peek() != b'"' as i32 {
+                return None;
+            }
+            let (kid, kkind) = p.read_value()?;
+            if kkind != Kind::String || p.stack.len() != 1 || p.stack[0].expect != Expect::Colon {
+                return None;
+            }
+            let is_features = p.doc.get(kid).bytes() == b"features";
+            p.skip_ws();
+            if p.read() != b':' as i32 {
+                return None;
+            }
+            p.stack[0].expect = Expect::Value;
+            p.skip_ws();
+            if is_features {
+                if p.read() != b'[' as i32 {
+                    return None;
+                }
+                return Some((p.pos, header_hashes));
+            }
+            // Parse the complete value for this non-features top-level key.
+            loop {
+                let (vid, vkind) = p.read_value()?;
+                if vkind == Kind::Hash {
+                    header_hashes += 1;
+                    if is_special_hash(p.doc.get(vid)) {
+                        return None;
+                    }
+                }
+                if p.stack.len() == 1 && p.stack[0].expect == Expect::Comma {
+                    break;
+                }
+            }
+            p.skip_ws();
+            if p.read() != b',' as i32 {
+                return None;
+            }
+            p.stack[0].expect = Expect::Key;
+        }
+        None
     }
 
     #[inline]
@@ -395,6 +516,9 @@ impl<'a> Parser<'a> {
             Kind::Array => {
                 if f.expect == Expect::Item {
                     f.expect = Expect::Comma;
+                    if self.in_virtual_array && depth == 0 {
+                        self.virtual_items += 1;
+                    }
                     let o = self.doc.alloc(kind, c);
                     self.doc.open[depth].push(o);
                     Some(o)
@@ -531,7 +655,7 @@ impl<'a> Parser<'a> {
 
             let c = self.read();
             if c < 0 {
-                if !self.stack.is_empty() {
+                if self.in_container() {
                     self.error = Some("Reached EOF without all containers being closed");
                 }
                 return None;
@@ -557,6 +681,10 @@ impl<'a> Parser<'a> {
                 }
 
                 b']' => {
+                    if self.in_virtual_array && self.stack.len() == 1 {
+                        self.error = Some("Found ] at top level");
+                        return None;
+                    }
                     let f = match self.stack.last() {
                         Some(f) => *f,
                         None => {

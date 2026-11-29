@@ -50,3 +50,61 @@ fn tiles_and_joins_from_fields() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn fast_mode_converges_within_tile_size_limit() {
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("manby-fast-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+
+    // 10,000 dense points with unique attributes so z0..z2 exceed -M 16000 and
+    // trigger both the two-point marginal sample probe (>= 4096 features) and
+    // surviving-feature threshold selection.
+    let pts_path = dir.join("points.geojsonl");
+    {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&pts_path).unwrap());
+        for i in 0..10_000u32 {
+            let lon = -10.0 + (i % 200) as f64 * 0.05;
+            let lat = 35.0 + (i / 200) as f64 * 0.05;
+            writeln!(
+                f,
+                r#"{{"type":"Feature","properties":{{"id":{i},"v":{:.3}}},"geometry":{{"type":"Point","coordinates":[{lon:.4},{lat:.4}]}}}}"#,
+                (i as f64 * 0.37) % 100.0
+            )
+            .unwrap();
+        }
+    }
+
+    let out = path("points-fast.pmtiles");
+    let args = [
+        "manby",
+        "-q",
+        "-f",
+        "-z2",
+        "-Z0",
+        "-M16000",
+        "--drop-densest-as-needed",
+        "--fast",
+        "-o",
+        &out,
+        &pts_path.to_string_lossy(),
+    ];
+    let opts = manby::options::parse_args(&args.map(String::from)).unwrap();
+    let summary = manby::run(&opts).unwrap();
+    assert!(!summary.incomplete);
+    assert!(summary.tiles > 0);
+
+    let report = manby::stats::report(&out, false, 10).unwrap();
+    for z in &report.zooms {
+        assert!(
+            z.max <= 16_000,
+            "zoom {} tile {} bytes exceeded -M 16000",
+            z.z,
+            z.max
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

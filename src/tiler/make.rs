@@ -1053,6 +1053,22 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
         let mut attribute_values: Vec<f64> = Vec::new();
         let mut attribute_values_increment: usize = 1;
 
+        // Under `--fast`, sample only features that survive tiny-polygon /
+        // small-line culling and the current threshold so threshold retries
+        // converge in 1-2 attempts instead of wading through already-culled features.
+        let mut kept_gaps: Vec<u64> = Vec::new();
+        let mut kept_gaps_increment: usize = 1;
+        let mut kept_gaps_seq: usize = 0;
+        let mut kept_extents: Vec<i64> = Vec::new();
+        let mut kept_extents_increment: usize = 1;
+        let mut kept_extents_seq: usize = 0;
+        let mut kept_drop_sequences: Vec<u64> = Vec::new();
+        let mut kept_drop_sequences_increment: usize = 1;
+        let mut kept_drop_sequences_seq: usize = 0;
+        let mut kept_attribute_values: Vec<f64> = Vec::new();
+        let mut kept_attribute_values_increment: usize = 1;
+        let mut kept_attribute_values_seq: usize = 0;
+
         let mut coalesced_area: f64 = 0.0;
         let mut shared_nodes = DrawVec::new();
 
@@ -1250,6 +1266,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 }};
             }
 
+            let mut kept_attr_val: Option<f64> = None;
             if dropped == FEATURE_KEPT {
                 if gamma > 0.0
                     && manage_gap(f.index(), &mut previndex, scale, gamma, &mut gap) != 0
@@ -1272,13 +1289,17 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                 } else if o.a(A_DROP_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
-                    add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                    if !o.fast {
+                        add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                    }
                     if gap < mingap && drop_unless_multiplier!() {
                         continue;
                     }
                 } else if z <= cluster_maxzoom && o.a(A_CLUSTER_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
-                    add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                    if !o.fast {
+                        add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                    }
                     if gap < mingap
                         && let Some(w) =
                             find_feature_to_accumulate_onto(&layer.features, t, i64::MAX)
@@ -1288,7 +1309,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                 } else if o.a(A_COALESCE_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
-                    add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                    if !o.fast {
+                        add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                    }
                     if gap < mingap
                         && let Some(w) =
                             find_feature_to_accumulate_onto(&layer.features, t, i64::MAX)
@@ -1297,7 +1320,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_DROP_SMALLEST_AS_NEEDED) {
-                    add_sample_to(&mut extents, extent, &mut extents_increment, seq);
+                    if !o.fast {
+                        add_sample_to(&mut extents, extent, &mut extents_increment, seq);
+                    }
                     if minextent != 0
                         && extent as f64 + coalesced_area <= minextent as f64
                         && drop_unless_multiplier!()
@@ -1305,7 +1330,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_COALESCE_SMALLEST_AS_NEEDED) {
-                    add_sample_to(&mut extents, extent, &mut extents_increment, seq);
+                    if !o.fast {
+                        add_sample_to(&mut extents, extent, &mut extents_increment, seq);
+                    }
                     if minextent != 0
                         && extent as f64 + coalesced_area <= minextent as f64
                         && let Some(w) =
@@ -1315,12 +1342,14 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_DROP_FRACTION_AS_NEEDED) || o.p(P_DYNAMIC_DROP) {
-                    add_sample_to(
-                        &mut drop_sequences,
-                        drop_sequence,
-                        &mut drop_sequences_increment,
-                        seq,
-                    );
+                    if !o.fast {
+                        add_sample_to(
+                            &mut drop_sequences,
+                            drop_sequence,
+                            &mut drop_sequences_increment,
+                            seq,
+                        );
+                    }
                     if mindrop_sequence != 0
                         && drop_sequence <= mindrop_sequence
                         && drop_unless_multiplier!()
@@ -1328,12 +1357,14 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_COALESCE_FRACTION_AS_NEEDED) {
-                    add_sample_to(
-                        &mut drop_sequences,
-                        drop_sequence,
-                        &mut drop_sequences_increment,
-                        seq,
-                    );
+                    if !o.fast {
+                        add_sample_to(
+                            &mut drop_sequences,
+                            drop_sequence,
+                            &mut drop_sequences_increment,
+                            seq,
+                        );
+                    }
                     if mindrop_sequence != 0
                         && drop_sequence <= mindrop_sequence
                         && let Some(w) =
@@ -1383,12 +1414,14 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
 
                     if attr_valid {
-                        add_sample_to(
-                            &mut attribute_values,
-                            attr_numeric,
-                            &mut attribute_values_increment,
-                            seq,
-                        );
+                        if !o.fast {
+                            add_sample_to(
+                                &mut attribute_values,
+                                attr_numeric,
+                                &mut attribute_values_increment,
+                                seq,
+                            );
+                        }
                         let should_drop = if drop_by_attribute_descending {
                             minattribute != f64::INFINITY && attr_numeric > minattribute
                         } else {
@@ -1397,6 +1430,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         if should_drop && drop_unless_multiplier!() {
                             continue;
                         }
+                        kept_attr_val = Some(attr_numeric);
                     }
                 }
             }
@@ -1454,6 +1488,51 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             let sfindex = f.index();
 
             if !sf_geom!().is_empty() {
+                if o.fast
+                    && dropped == FEATURE_KEPT
+                    && !(z <= cluster_maxzoom && cluster_distance != 0)
+                {
+                    if o.a(A_DROP_DENSEST_AS_NEEDED)
+                        || (z <= cluster_maxzoom && o.a(A_CLUSTER_DENSEST_AS_NEEDED))
+                        || o.a(A_COALESCE_DENSEST_AS_NEEDED)
+                    {
+                        add_sample_to(
+                            &mut kept_gaps,
+                            rt.gap(seq),
+                            &mut kept_gaps_increment,
+                            kept_gaps_seq,
+                        );
+                        kept_gaps_seq += 1;
+                    } else if o.a(A_DROP_SMALLEST_AS_NEEDED) || o.a(A_COALESCE_SMALLEST_AS_NEEDED) {
+                        add_sample_to(
+                            &mut kept_extents,
+                            extent,
+                            &mut kept_extents_increment,
+                            kept_extents_seq,
+                        );
+                        kept_extents_seq += 1;
+                    } else if o.a(A_DROP_FRACTION_AS_NEEDED)
+                        || o.a(A_COALESCE_FRACTION_AS_NEEDED)
+                        || o.p(P_DYNAMIC_DROP)
+                    {
+                        add_sample_to(
+                            &mut kept_drop_sequences,
+                            drop_sequence,
+                            &mut kept_drop_sequences_increment,
+                            kept_drop_sequences_seq,
+                        );
+                        kept_drop_sequences_seq += 1;
+                    } else if let Some(val) = kept_attr_val {
+                        add_sample_to(
+                            &mut kept_attribute_values,
+                            val,
+                            &mut kept_attribute_values_increment,
+                            kept_attribute_values_seq,
+                        );
+                        kept_attribute_values_seq += 1;
+                    }
+                }
+
                 let mut adjusted_max_tile_size = max_tile_size;
                 if lead_features_count > 0 {
                     adjusted_max_tile_size = adjusted_max_tile_size.wrapping_mul(
@@ -1814,12 +1893,10 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
         }
 
         let trace_select = trace_start.elapsed().as_secs_f64();
-        let mut tile: Vec<LayerEnc<'_>> = Vec::new();
-        let mut mvt_tile = MvtTile::default();
-        let mut tile_geoms: Vec<&DrawVec> = Vec::new();
-        let mut feature_count: u64 = 0;
 
-        for (li, lf) in layer_list.iter_mut() {
+        let mut feature_count: u64 = 0;
+        let mut nonempty_features: u64 = 0;
+        for (_, lf) in layer_list.iter_mut() {
             let layer_features = &mut lf.features;
             feature_count += layer_features.len() as u64;
             for f in layer_features.iter_mut() {
@@ -1827,7 +1904,183 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 if t == VT_LINE || t == VT_POLYGON {
                     f.geometry = remove_noop(std::mem::take(&mut f.geometry), t, 0);
                 }
+                if !f.geometry.is_empty() {
+                    nonempty_features += 1;
+                }
             }
+        }
+
+        // Under `--fast`, skip full LayerEnc building, MVT encoding, and gzip
+        // when the tile already exceeds the feature limit or a cheap two-point
+        // marginal sample shows the compressed size is well above the byte limit.
+        if o.fast
+            && postfilter.is_none()
+            && nonempty_features > 0
+            && !(trying_to_stop_early && line_detail == first_detail)
+        {
+            if z == 0 && rt.unclipped_features < rt.original_features / 2 && !o.clipbboxes {
+                eprintln!("\n\nMore than half the features were clipped away at zoom level 0.");
+                eprintln!("Is your data in the wrong projection? It should be in WGS84/EPSG:4326.");
+            }
+
+            let mut adj_fc = feature_count;
+            let mut adj_nonempty = nonempty_features;
+            if kept > 0 {
+                adj_fc = adj_fc.wrapping_mul(skipped + kept) / kept;
+                adj_nonempty = adj_nonempty.wrapping_mul(skipped + kept) / kept;
+            }
+
+            let over_count =
+                too_many_features || (adj_fc > adjusted_max_tile_features && !o.p(P_FEATURE_LIMIT));
+            if over_count {
+                if adj_fc > res.feature_count_out {
+                    res.feature_count_out = adj_fc;
+                }
+                if !quiet {
+                    eprintln!(
+                        "tile {}/{}/{} has {} (estimated {}) features, >{}    ",
+                        z, tx, ty, feature_count, adj_fc, adjusted_max_tile_features
+                    );
+                }
+                let mut limit = adjusted_max_tile_features as f64;
+                let mut actual = adj_fc as f64;
+                if o.mlt.is_none()
+                    && !o.p(P_KILOBYTE_LIMIT)
+                    && let Some(est_gz) = estimate_tile_size(
+                        ctx,
+                        &ax,
+                        &layer_list,
+                        tile_detail,
+                        nonempty_features,
+                        adj_nonempty,
+                    )
+                    && est_gz > adjusted_max_tile_size as f64 * 1.45
+                    && est_gz / adjusted_max_tile_size as f64 > actual / limit
+                {
+                    limit = adjusted_max_tile_size as f64;
+                    actual = est_gz;
+                }
+                match retry_threshold(
+                    ctx,
+                    &mut res,
+                    limit,
+                    actual,
+                    feature_count > layer_list.len() as u64,
+                    0.95,
+                    &mut Retry {
+                        gamma: &mut gamma,
+                        mingap: &mut mingap,
+                        minextent: &mut minextent,
+                        mindrop_sequence: &mut mindrop_sequence,
+                        minattribute: &mut minattribute,
+                        mingap_fraction: &mut mingap_fraction,
+                        minextent_fraction: &mut minextent_fraction,
+                        mindrop_sequence_fraction: &mut mindrop_sequence_fraction,
+                        minattribute_fraction: &mut minattribute_fraction,
+                        gaps: &mut gaps,
+                        extents: &mut extents,
+                        drop_sequences: &mut drop_sequences,
+                        attribute_values: &mut attribute_values,
+                        kept_gaps: &mut kept_gaps,
+                        kept_extents: &mut kept_extents,
+                        kept_drop_sequences: &mut kept_drop_sequences,
+                        kept_attribute_values: &mut kept_attribute_values,
+                    },
+                    true,
+                ) {
+                    RetryOutcome::Again => {
+                        line_detail += 1;
+                        line_detail = next_detail(line_detail);
+                        continue;
+                    }
+                    RetryOutcome::Fail => {
+                        res.len = -1;
+                        return res;
+                    }
+                    RetryOutcome::Abort(message) => {
+                        res.len = -1;
+                        res.error = Some(message);
+                        return res;
+                    }
+                    RetryOutcome::ReduceDetail => unreachable!(),
+                }
+            } else if o.mlt.is_none()
+                && !o.p(P_KILOBYTE_LIMIT)
+                && nonempty_features >= 4096
+                && can_drop_as_needed(o, z, cluster_maxzoom)
+                && let Some(est_gz) = estimate_tile_size(
+                    ctx,
+                    &ax,
+                    &layer_list,
+                    tile_detail,
+                    nonempty_features,
+                    adj_nonempty,
+                )
+                && est_gz > adjusted_max_tile_size as f64 * 1.45
+            {
+                if est_gz as u64 > res.tile_size_out {
+                    res.tile_size_out = est_gz as u64;
+                }
+                if !quiet {
+                    eprintln!(
+                        "tile {}/{}/{} estimated size is {} with detail {}, >{}    ",
+                        z, tx, ty, est_gz as u64, line_detail, adjusted_max_tile_size
+                    );
+                }
+                match retry_threshold(
+                    ctx,
+                    &mut res,
+                    adjusted_max_tile_size as f64,
+                    est_gz,
+                    feature_count > layer_list.len() as u64,
+                    0.75,
+                    &mut Retry {
+                        gamma: &mut gamma,
+                        mingap: &mut mingap,
+                        minextent: &mut minextent,
+                        mindrop_sequence: &mut mindrop_sequence,
+                        minattribute: &mut minattribute,
+                        mingap_fraction: &mut mingap_fraction,
+                        minextent_fraction: &mut minextent_fraction,
+                        mindrop_sequence_fraction: &mut mindrop_sequence_fraction,
+                        minattribute_fraction: &mut minattribute_fraction,
+                        gaps: &mut gaps,
+                        extents: &mut extents,
+                        drop_sequences: &mut drop_sequences,
+                        attribute_values: &mut attribute_values,
+                        kept_gaps: &mut kept_gaps,
+                        kept_extents: &mut kept_extents,
+                        kept_drop_sequences: &mut kept_drop_sequences,
+                        kept_attribute_values: &mut kept_attribute_values,
+                    },
+                    false,
+                ) {
+                    RetryOutcome::Again => {
+                        line_detail += 1;
+                        line_detail = next_detail(line_detail);
+                        continue;
+                    }
+                    RetryOutcome::Fail => {
+                        res.len = -1;
+                        return res;
+                    }
+                    RetryOutcome::Abort(message) => {
+                        res.len = -1;
+                        res.error = Some(message);
+                        return res;
+                    }
+                    // Never reduce detail based on a sample estimate.
+                    RetryOutcome::ReduceDetail => {}
+                }
+            }
+        }
+
+        let mut tile: Vec<LayerEnc<'_>> = Vec::new();
+        let mut mvt_tile = MvtTile::default();
+        let mut tile_geoms: Vec<&DrawVec> = Vec::new();
+
+        for (li, lf) in layer_list.iter_mut() {
+            let layer_features = &mut lf.features;
 
             let name = &store.layers[*li as usize].name;
             let extent = 1i64 << tile_detail;
@@ -1990,6 +2243,10 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         extents: &mut extents,
                         drop_sequences: &mut drop_sequences,
                         attribute_values: &mut attribute_values,
+                        kept_gaps: &mut kept_gaps,
+                        kept_extents: &mut kept_extents,
+                        kept_drop_sequences: &mut kept_drop_sequences,
+                        kept_attribute_values: &mut kept_attribute_values,
                     },
                     true,
                 ) {
@@ -2142,6 +2399,10 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         extents: &mut extents,
                         drop_sequences: &mut drop_sequences,
                         attribute_values: &mut attribute_values,
+                        kept_gaps: &mut kept_gaps,
+                        kept_extents: &mut kept_extents,
+                        kept_drop_sequences: &mut kept_drop_sequences,
+                        kept_attribute_values: &mut kept_attribute_values,
                     },
                     false,
                 ) {
@@ -2208,6 +2469,140 @@ struct Retry<'r> {
     extents: &'r mut Vec<i64>,
     drop_sequences: &'r mut Vec<u64>,
     attribute_values: &'r mut Vec<f64>,
+    kept_gaps: &'r mut Vec<u64>,
+    kept_extents: &'r mut Vec<i64>,
+    kept_drop_sequences: &'r mut Vec<u64>,
+    kept_attribute_values: &'r mut Vec<f64>,
+}
+
+fn can_drop_as_needed(o: &super::TileOptions, z: i32, cluster_maxzoom: i32) -> bool {
+    o.a(A_INCREASE_GAMMA_AS_NEEDED)
+        || o.a(A_DROP_DENSEST_AS_NEEDED)
+        || o.a(A_COALESCE_DENSEST_AS_NEEDED)
+        || (z <= cluster_maxzoom && o.a(A_CLUSTER_DENSEST_AS_NEEDED))
+        || o.a(A_DROP_SMALLEST_AS_NEEDED)
+        || o.a(A_COALESCE_SMALLEST_AS_NEEDED)
+        || o.a(A_DROP_BY_ATTRIBUTE_AS_NEEDED)
+        || o.a(A_DROP_FRACTION_AS_NEEDED)
+        || o.a(A_COALESCE_FRACTION_AS_NEEDED)
+        || o.p(P_DYNAMIC_DROP)
+}
+
+/// Encodes a strided sample of non-empty features across `layer_list` into MVT
+/// bytes and returns `(sampled_count, compressed_or_raw_len)`.
+fn sample_gzip_len(
+    ctx: &Ctx<'_>,
+    ax: &Attrs<'_>,
+    layer_list: &[(u32, LayerFeatures)],
+    tile_detail: i32,
+    stride: usize,
+    even_only: bool,
+    max_samples: usize,
+) -> Option<(usize, usize)> {
+    let store = ctx.store;
+    let o = ctx.o;
+    let extent = 1i64 << tile_detail;
+    let mut seen: usize = 0;
+    let mut hit: usize = 0;
+    let mut sampled: usize = 0;
+    let mut tile: Vec<LayerEnc<'_>> = Vec::with_capacity(layer_list.len());
+    let mut tile_geoms: Vec<&DrawVec> = Vec::with_capacity(max_samples);
+
+    for (li, lf) in layer_list {
+        let name = &store.layers[*li as usize].name;
+        let mut enc = LayerEnc::new(&ctx.codes, name, extent);
+        for f in &lf.features {
+            if f.geometry.is_empty() {
+                continue;
+            }
+            let at_stride = seen.is_multiple_of(stride);
+            seen += 1;
+            if !at_stride {
+                continue;
+            }
+            let take = (!even_only || hit.is_multiple_of(2)) && sampled < max_samples;
+            hit += 1;
+            if !take {
+                continue;
+            }
+            let sfe = &store.features[f.fi as usize];
+            enc.feature(
+                f.t as i32,
+                sfe.has_id,
+                store.id(f.fi as usize),
+                tile_geoms.len(),
+            );
+            tile_geoms.push(&f.geometry);
+            for a in ax.of(f) {
+                if ax.live(a) {
+                    enc.tag_store(ax.key(a), ctx.key_slots[a.key as usize], a.value);
+                }
+            }
+            for a in 0..f.full_len() {
+                let (k, sv) = f.full_at(a);
+                let v = stringified_to_mvt_value(sv.type_, &sv.s);
+                enc.tag_extra(k, &v);
+            }
+            if o.a(A_CALCULATE_FEATURE_DENSITY) {
+                let glow = if f.spacing > 0.0 {
+                    ((1.0 / f.spacing) as i32).min(255)
+                } else {
+                    255
+                };
+                let mut v = MvtValue {
+                    type_: MVT_SINT,
+                    ..Default::default()
+                };
+                v.numeric_value.set_sint_value(glow as i64);
+                enc.tag_extra("tippecanoe_feature_density", &v);
+            }
+            sampled += 1;
+        }
+        if !enc.is_empty() {
+            tile.push(enc);
+        }
+    }
+    if sampled == 0 {
+        return None;
+    }
+    let mut pbf = Vec::new();
+    for layer in tile {
+        layer.finish(&tile_geoms, &ctx.helpers, &mut pbf).ok()?;
+    }
+    let len = if o.p(P_TILE_COMPRESSION) {
+        pbf.len()
+    } else {
+        crate::compress::gzip(&pbf, true).len()
+    };
+    Some((sampled, len))
+}
+
+/// Two-point marginal compressed-size estimate from nested strided samples of
+/// 512 and 1024 features. Taking the 512-feature sample as a strict subset of
+/// the 1024-feature sample cancels constant layer/value-table overhead without
+/// sampling variance between disjoint feature sets.
+fn estimate_tile_size(
+    ctx: &Ctx<'_>,
+    ax: &Attrs<'_>,
+    layer_list: &[(u32, LayerFeatures)],
+    tile_detail: i32,
+    nonempty_features: u64,
+    adjusted_nonempty: u64,
+) -> Option<f64> {
+    const N1: usize = 512;
+    const N2: usize = 1024;
+    if nonempty_features < (N2 * 2) as u64 {
+        return None;
+    }
+    let stride = (nonempty_features as usize / N2).max(1);
+    let (n1, s1) = sample_gzip_len(ctx, ax, layer_list, tile_detail, stride, true, N1)?;
+    let (n2, s2) = sample_gzip_len(ctx, ax, layer_list, tile_detail, stride, false, N2)?;
+    if n2 <= n1 {
+        return None;
+    }
+    let marginal = s2.saturating_sub(s1) as f64 / (n2 - n1) as f64;
+    let remaining = adjusted_nonempty.saturating_sub(n1 as u64) as f64;
+    Some(s1 as f64 + marginal * remaining)
 }
 
 enum RetryOutcome {
@@ -2261,6 +2656,7 @@ fn retry_threshold(
             || o.a(A_COALESCE_DENSEST_AS_NEEDED)
             || o.a(A_CLUSTER_DENSEST_AS_NEEDED))
     {
+        let step_keep = (limit / actual * 0.80).clamp(1e-6, 0.80);
         *r.mingap_fraction = *r.mingap_fraction * limit / actual * 0.80;
         if *r.mingap_fraction > 0.80 {
             if !quiet {
@@ -2271,7 +2667,20 @@ fn retry_threshold(
             }
             *r.mingap_fraction = 0.80;
         }
-        let m = choose_mingap(r.gaps, *r.mingap_fraction, *r.mingap);
+        let m = if o.fast && !r.kept_gaps.is_empty() {
+            let m_kept = choose_mingap(r.kept_gaps, step_keep, *r.mingap);
+            if m_kept > *r.mingap {
+                m_kept
+            } else if more_features_than_layers {
+                r.mingap.saturating_add(1)
+            } else {
+                *r.mingap
+            }
+        } else if !r.gaps.is_empty() {
+            choose_mingap(r.gaps, *r.mingap_fraction, *r.mingap)
+        } else {
+            *r.mingap
+        };
         if m > *r.mingap {
             *r.mingap = m;
             if *r.mingap > res.th_out.mingap {
@@ -2289,6 +2698,7 @@ fn retry_threshold(
             RetryOutcome::Abort("Can't increase feature gap threshold further".to_string())
         }
     } else if o.a(A_DROP_SMALLEST_AS_NEEDED) || o.a(A_COALESCE_SMALLEST_AS_NEEDED) {
+        let step_keep = (limit / actual * 0.75).clamp(1e-6, 0.80);
         *r.minextent_fraction = *r.minextent_fraction * limit / actual * 0.75;
         if *r.minextent_fraction > 0.80 {
             if !quiet {
@@ -2299,7 +2709,20 @@ fn retry_threshold(
             }
             *r.minextent_fraction = 0.80;
         }
-        let m = choose_minextent(r.extents, *r.minextent_fraction, *r.minextent);
+        let m = if o.fast && !r.kept_extents.is_empty() {
+            let m_kept = choose_minextent(r.kept_extents, step_keep, *r.minextent);
+            if m_kept > *r.minextent {
+                m_kept
+            } else if more_features_than_layers {
+                r.minextent.saturating_add(1)
+            } else {
+                *r.minextent
+            }
+        } else if !r.extents.is_empty() {
+            choose_minextent(r.extents, *r.minextent_fraction, *r.minextent)
+        } else {
+            *r.minextent
+        };
         if m > *r.minextent {
             *r.minextent = m;
             if *r.minextent > res.th_out.minextent {
@@ -2317,6 +2740,7 @@ fn retry_threshold(
             RetryOutcome::Abort("Can't increase feature area threshold further".to_string())
         }
     } else if o.a(A_DROP_BY_ATTRIBUTE_AS_NEEDED) {
+        let step_keep = (limit / actual * 0.75).clamp(1e-6, 0.80);
         *r.minattribute_fraction = *r.minattribute_fraction * limit / actual * 0.75;
         if *r.minattribute_fraction > 0.80 {
             if !quiet {
@@ -2329,24 +2753,35 @@ fn retry_threshold(
         }
 
         let desc = o.drop_by_attribute_descending;
-        if r.attribute_values.is_empty() && !quiet {
+        let attr_samples = if o.fast {
+            &mut *r.kept_attribute_values
+        } else {
+            &mut *r.attribute_values
+        };
+        if attr_samples.is_empty() && !quiet {
             eprintln!(
                 "Warning: no features had a numeric value for attribute '{}'",
                 drop_by_attribute
             );
         }
-        let m = choose_minattribute(
-            r.attribute_values,
-            *r.minattribute_fraction,
-            *r.minattribute,
-            desc,
-        );
-        let better = if desc {
-            m < *r.minattribute
-        } else {
-            m > *r.minattribute
+        let is_better = |m: f64| {
+            if desc {
+                m < *r.minattribute
+            } else {
+                m > *r.minattribute
+            }
         };
-        if better {
+        let m = if !attr_samples.is_empty() {
+            let frac = if o.fast {
+                step_keep
+            } else {
+                *r.minattribute_fraction
+            };
+            choose_minattribute(attr_samples, frac, *r.minattribute, desc)
+        } else {
+            *r.minattribute
+        };
+        if is_better(m) {
             *r.minattribute = m;
             let propagate = if desc {
                 *r.minattribute < res.th_out.minattribute
@@ -2383,6 +2818,7 @@ fn retry_threshold(
             || o.a(A_COALESCE_FRACTION_AS_NEEDED)
             || o.p(P_DYNAMIC_DROP))
     {
+        let step_keep = (limit / actual * fraction_factor).clamp(1e-6, 0.80);
         *r.mindrop_sequence_fraction =
             *r.mindrop_sequence_fraction * limit / actual * fraction_factor;
         if *r.mindrop_sequence_fraction > 0.80 {
@@ -2394,11 +2830,25 @@ fn retry_threshold(
             }
             *r.mindrop_sequence_fraction = 0.80;
         }
-        let m = choose_mindrop_sequence(
-            r.drop_sequences,
-            *r.mindrop_sequence_fraction,
-            *r.mindrop_sequence,
-        );
+        let m = if o.fast && !r.kept_drop_sequences.is_empty() {
+            let m_kept =
+                choose_mindrop_sequence(r.kept_drop_sequences, step_keep, *r.mindrop_sequence);
+            if m_kept > *r.mindrop_sequence {
+                m_kept
+            } else if more_features_than_layers {
+                r.mindrop_sequence.saturating_add(1)
+            } else {
+                *r.mindrop_sequence
+            }
+        } else if !r.drop_sequences.is_empty() {
+            choose_mindrop_sequence(
+                r.drop_sequences,
+                *r.mindrop_sequence_fraction,
+                *r.mindrop_sequence,
+            )
+        } else {
+            *r.mindrop_sequence
+        };
         if m > *r.mindrop_sequence {
             *r.mindrop_sequence = m;
             if *r.mindrop_sequence > res.th_out.mindrop_sequence {

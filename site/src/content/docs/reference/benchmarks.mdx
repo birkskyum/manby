@@ -16,6 +16,17 @@ An Apple M5 Max, 18 cores, 128 GB.
 
 <BarChart chart={charts.macosMemory} />
 
+### Opt-in `--fast` mode
+
+When tippecanoe-identical tile selection is not required, [`--fast`](../options/) checks tile size limits with libdeflate, probes oversized tiles from a sample before encoding them in full, and updates `-as-needed` thresholds from surviving features. Combining it with [`--as-needed-per-tile`](../../guides/per-tile/) avoids repeating zoom levels (medians of three runs on the same Mac):
+
+| Benchmark | Default (tippecanoe tiles) | `--fast` | `--fast --as-needed-per-tile` |
+| --- | --- | --- | --- |
+| Points, dropping the densest as needed | 3.36 s, 927 MB | 1.86 s, 915 MB | 1.67 s, 916 MB |
+| Roads to z14 | 0.73 s, 234 MB | 0.72 s, 244 MB | 0.70 s, 237 MB |
+| Tracts to z12 | 3.14 s, 446 MB | 2.49 s, 449 MB | 2.22 s, 389 MB |
+| Tracts, coalescing the densest as needed | 1.99 s, 468 MB | 1.36 s, 478 MB | 1.11 s, 481 MB |
+
 ## Linux
 
 A Lenovo Yoga Slim 7x, Snapdragon X Elite, 12 cores, 32 GB, Arch Linux ARM.

@@ -82,11 +82,11 @@ fn low_zoom_retry_converges_when_simplification_drops_collected_features() {
             "--maximum-tile-features=1000",
             "--drop-densest-as-needed",
             "--extend-zooms-if-still-dropping",
-            "--fast",
+            "--as-needed-per-tile",
         ][..],
     ] {
-        let out = dir.join(if extra.contains(&"--fast") {
-            "fast.pmtiles"
+        let out = dir.join(if extra.contains(&"--as-needed-per-tile") {
+            "per-tile.pmtiles"
         } else {
             "default.pmtiles"
         });

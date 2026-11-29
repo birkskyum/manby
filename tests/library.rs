@@ -77,7 +77,7 @@ fn fast_mode_converges_within_tile_size_limit() {
         }
     }
 
-    let out = path("points-fast.pmtiles");
+    let out = path("points-per-tile.pmtiles");
     let args = [
         "manby",
         "-q",
@@ -86,7 +86,7 @@ fn fast_mode_converges_within_tile_size_limit() {
         "-Z0",
         "-M16000",
         "--drop-densest-as-needed",
-        "--fast",
+        "--as-needed-per-tile",
         "-o",
         &out,
         &pts_path.to_string_lossy(),
@@ -101,6 +101,37 @@ fn fast_mode_converges_within_tile_size_limit() {
         assert!(
             z.max <= 16_000,
             "zoom {} tile {} bytes exceeded -M 16000",
+            z.z,
+            z.max
+        );
+    }
+
+    // `--compression=zlib` must still size-check and store zlib streams under
+    // `--as-needed-per-tile`.
+    let out_zlib = path("points-per-tile-zlib.pmtiles");
+    let zlib_args = [
+        "manby",
+        "-q",
+        "-f",
+        "-z2",
+        "-Z0",
+        "-M16000",
+        "--drop-densest-as-needed",
+        "--as-needed-per-tile",
+        "--compression=zlib",
+        "-o",
+        &out_zlib,
+        &pts_path.to_string_lossy(),
+    ];
+    let zlib_opts = manby::options::parse_args(&zlib_args.map(String::from)).unwrap();
+    let zlib_summary = manby::run(&zlib_opts).unwrap();
+    assert!(!zlib_summary.incomplete);
+    assert!(zlib_summary.tiles > 0);
+    let zlib_report = manby::stats::report(&out_zlib, false, 10).unwrap();
+    for z in &zlib_report.zooms {
+        assert!(
+            z.max <= 16_000,
+            "zlib zoom {} tile {} bytes exceeded -M 16000",
             z.z,
             z.max
         );

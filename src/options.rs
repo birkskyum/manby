@@ -99,11 +99,15 @@ pub struct Options {
     /// fit goes to temporary files. None means half of the memory available at
     /// start (respecting Linux cgroup limits), capped at half of physical memory.
     pub memory_budget: Option<u64>,
-    /// Make different tiles from tippecanoe's where that is faster. See DESIGN.md.
+    /// Deprecated no-op; `--as-needed-per-tile` enables the fast per-tile path.
+    #[deprecated(note = "no-op; --as-needed-per-tile enables the fast per-tile path")]
     pub fast: bool,
     /// `--as-needed-per-tile`: a tile too big keeps the thresholds it raised
     /// for itself, rather than its zoom level being made again with the
-    /// highest. Different tiles from tippecanoe's.
+    /// highest. Also uses faster overflow probing, surviving-feature retry
+    /// sampling, libdeflate size checks (unless `--compression=zlib`), and
+    /// single-pass cleaning of coalesced polygons. Different tiles from
+    /// tippecanoe's.
     pub as_needed_per_tile: bool,
     /// `--shard I/N`: make part `I` of `N` of the tileset, for `manby merge`.
     pub shard: Option<crate::shard::Shard>,
@@ -329,6 +333,7 @@ pub struct Options {
 }
 
 impl Default for Options {
+    #[allow(deprecated)]
     fn default() -> Self {
         Options {
             inputs: Vec::new(),
@@ -648,6 +653,21 @@ impl Options {
 
         if self.h3 {
             self.check_h3()?;
+        }
+
+        #[allow(deprecated)]
+        if self.fast {
+            if self.as_needed_per_tile {
+                warnings.push(format!(
+                    "{}: --fast is deprecated and has no effect; --as-needed-per-tile already enables it",
+                    argv0
+                ));
+            } else {
+                warnings.push(format!(
+                    "{}: --fast is deprecated and has no effect; use --as-needed-per-tile for faster per-tile fitting",
+                    argv0
+                ));
+            }
         }
 
         // Wait until here to project the bounding box, so that the behavior is
@@ -1439,7 +1459,6 @@ fn long_options_orig() -> Vec<LongOption> {
         heading("Version"),
         opt("version", NO, b'v'),
         heading("manby"),
-        opt("fast", NO, b'~'),
         opt("as-needed-per-tile", NO, b'~'),
         opt("shard", REQ, b'~'),
         opt("shard-zoom", REQ, b'~'),
@@ -1543,7 +1562,9 @@ pub fn parse_args(argv: &[String]) -> crate::Result<Options> {
     };
 
     let long_options_orig = long_options_orig();
-    let long_options = strip_usage_headings(&long_options_orig);
+    let mut long_options = strip_usage_headings(&long_options_orig);
+    // Accepted as a hidden deprecated no-op so existing scripts keep working.
+    long_options.push(opt("fast", NO, b'~'));
     let getopt_str = getopt_string(&long_options);
 
     let mut out_mbtiles: Option<String> = None;
@@ -1732,6 +1753,7 @@ pub fn parse_args(argv: &[String]) -> crate::Result<Options> {
                             require_long(&optarg, "Maximum string attribute length", &argv0)?
                                 as usize
                     }
+                    #[allow(deprecated)]
                     "fast" => o.fast = true,
                     "as-needed-per-tile" => o.as_needed_per_tile = true,
                     "shard" => match crate::shard::Shard::parse(arg) {
@@ -2244,13 +2266,26 @@ mod tests {
             "tippecanoe -f -o out.mbtiles -z12 -Z0 --coalesce-densest-as-needed --fast --as-needed-per-tile in.json",
         ))
         .unwrap();
-        assert!(o.fast && o.as_needed_per_tile);
+        #[allow(deprecated)]
+        {
+            assert!(o.fast && o.as_needed_per_tile);
+        }
         assert!(matches!(o.output, Output::Mbtiles(_)));
         o.tippecanoe_cpus = 4;
-        o.resolve().unwrap();
+        let warnings = o.resolve().unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("--fast is deprecated")),
+            "expected deprecation warning, got {:?}",
+            warnings
+        );
         assert_eq!(o.full_detail, 12);
         assert_eq!(o.basezoom, 12);
         assert_eq!(o.geometry_scale, 32 - (12 + 12));
+
+        // `--fast` is hidden from `--help` usage output.
+        let help = parse_args(&args("manby --help")).unwrap_err().message;
+        assert!(!help.contains("--fast"), "help should not advertise --fast");
+        assert!(help.contains("--as-needed-per-tile"));
     }
 
     #[test]

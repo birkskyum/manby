@@ -685,9 +685,31 @@ pub fn center_of_mass(dv: &DrawVec, start: usize, end: usize, centre: Draw) -> D
         // Compute the final coordinates, adding back the values that have been neutralized
         Draw::new(
             VT_MOVETO,
-            bitfield40((translation.x as f64 + area_factor * sx) as i64),
-            bitfield40((translation.y as f64 + area_factor * sy) as i64),
+            bitfield40(f64_to_i64_x86(translation.x as f64 + area_factor * sx)),
+            bitfield40(f64_to_i64_x86(translation.y as f64 + area_factor * sy)),
         )
+    }
+}
+
+/// Converts `f64` to `i64` as x86-64 `cvttsd2si` does: in-range values truncate
+/// toward zero, while non-finite or out-of-range values yield `i64::MIN`
+/// (whose low 40 bits are 0 in `bitfield40`).
+///
+/// In tippecanoe's `center_of_mass_mp`, `ringcount` is an integer (`size_t`)
+/// accumulated by `ringcount += area`. A sliver polygon whose scaled area is
+/// strictly between 0 and 1 leaves `ringcount == 0` while `ringx`/`ringy` are
+/// non-zero, so `ringx / ringcount` is `±inf`. On x86-64 C++, converting `±inf`
+/// to `long long` yields `INT64_MIN` and `bitfield40(INT64_MIN) == 0`, whereas
+/// Rust's `+inf as i64` saturates to `i64::MAX` (`bitfield40(i64::MAX) == -1`),
+/// placing sliver polygons at the end of the Hilbert/quadkey sort instead of
+/// index 0.
+#[inline]
+fn f64_to_i64_x86(v: f64) -> i64 {
+    // 2^63 is the exact f64 upper bound (`i64::MAX as f64` rounds up to 2^63).
+    if v >= i64::MIN as f64 && v < 9223372036854775808.0 {
+        v as i64
+    } else {
+        i64::MIN
     }
 }
 
@@ -735,8 +757,8 @@ pub fn center_of_mass_mp(dv: &DrawVec) -> Draw {
 
     Draw::new(
         VT_MOVETO,
-        bitfield40((ringx / ringcount as f64) as i64),
-        bitfield40((ringy / ringcount as f64) as i64),
+        bitfield40(f64_to_i64_x86(ringx / ringcount as f64)),
+        bitfield40(f64_to_i64_x86(ringy / ringcount as f64)),
     )
 }
 
@@ -1701,6 +1723,15 @@ mod tests {
         let g =
             dv("1 0 0 2 100 0 2 100 100 2 0 100 2 0 0 1 200 0 2 400 0 2 400 400 2 200 400 2 200 0");
         assert_eq!(show(&vec![center_of_mass_mp(&g)]), "1 272 183 0");
+    }
+
+    #[test]
+    fn center_of_mass_sliver_with_sub_unit_area_matches_x86() {
+        // Right triangle with scaled area 0.5 at positive coordinates:
+        // integer ringcount truncates to 0, so ringx / ringcount is +inf.
+        // x86-64 cvttsd2si produces INT64_MIN, whose 40-bit bitfield is 0.
+        let g = dv("1 1000 2000 2 1001 2000 2 1000 2001 2 1000 2000");
+        assert_eq!(show(&vec![center_of_mass_mp(&g)]), "1 0 0 0");
     }
 
     #[test]

@@ -110,5 +110,81 @@ fn join_same_tiles_with_any_thread_count() {
             }
         }
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Regression test for issue #122: a sliver polygon whose scaled area is
+/// strictly between 0 and 1 must get Hilbert index 0 (sorting first), matching
+/// x86-64 tippecanoe under `--drop-densest-as-needed` and
+/// `--coalesce-densest-as-needed`.
+#[test]
+fn sliver_polygon_order_matches_x86_tippecanoe() {
+    let _g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("manby-sliver-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let geojson = dir.join("two.geojson");
+    std::fs::write(
+        &geojson,
+        concat!(
+            r#"{"type":"FeatureCollection","features":["#,
+            "\n",
+            r#"{"type":"Feature","properties":{"name":"sliver"},"geometry":{"type":"Polygon","coordinates":[[[9.139359,53.700239],[9.139354,53.700239],[9.139351,53.700240],[9.139353,53.700241],[9.139359,53.700239]]]}}"#,
+            ",\n",
+            r#"{"type":"Feature","properties":{"name":"small"},"geometry":{"type":"Polygon","coordinates":[[[9.139210,53.700335],[9.139230,53.700329],[9.139221,53.700318],[9.139189,53.700322],[9.139174,53.700329],[9.139182,53.700341],[9.139210,53.700335]]]}}"#,
+            "\n]}\n",
+        ),
+    )
+    .unwrap();
+
+    for flag in ["--drop-densest-as-needed", "--coalesce-densest-as-needed"] {
+        let out_dir = dir.join(flag.trim_start_matches('-'));
+        let argv = vec![
+            "manby".to_string(),
+            "-q".to_string(),
+            "-f".to_string(),
+            "-e".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            "-l".to_string(),
+            "s".to_string(),
+            "-Z14".to_string(),
+            "-z14".to_string(),
+            "--no-tiny-polygon-reduction".to_string(),
+            "--no-tile-compression".to_string(),
+            "--calculate-feature-index".to_string(),
+            flag.to_string(),
+            geojson.to_string_lossy().into_owned(),
+        ];
+        let o = manby::options::parse_args(&argv).unwrap();
+        manby::run(&o).unwrap();
+
+        let pbf = std::fs::read(out_dir.join("14/8607/5283.pbf")).unwrap();
+        let tile = manby::join::tile::Decoded::decode(&pbf).unwrap();
+        assert_eq!(tile.layers.len(), 1);
+        let layer = &tile.layers[0];
+        let name_key = layer.keys.iter().position(|k| k == "name").unwrap() as u32;
+        let ix_key = layer
+            .keys
+            .iter()
+            .position(|k| k == "tippecanoe:index")
+            .unwrap() as u32;
+
+        let mut names = Vec::new();
+        let mut indices = Vec::new();
+        for f in &layer.features {
+            let tags = &tile.tags[f.tags.start as usize..f.tags.end as usize];
+            for pair in tags.as_chunks::<2>().0 {
+                if pair[0] == name_key {
+                    if let manby::join::tile::Val::Str(s) = &layer.values[pair[1] as usize] {
+                        names.push(s.as_ref().to_string());
+                    }
+                } else if pair[0] == ix_key {
+                    indices.push(layer.values[pair[1] as usize].number().unwrap());
+                }
+            }
+        }
+        assert_eq!(names, vec!["sliver", "small"], "wrong order for {}", flag);
+        assert_eq!(indices[0], 0.0, "sliver index must be 0 for {}", flag);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

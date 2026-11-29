@@ -675,10 +675,10 @@ fn simplify_feature(
         let already_marked = o.a(A_DETECT_SHARED_BORDERS) && t == VT_POLYGON;
 
         if !already_marked {
-            // Under `--fast`, simplify coalesced polygon rings before the
+            // Under `--as-needed-per-tile`, simplify coalesced polygon rings before the
             // tile-scale Wagyu union in `simplify_and_scale` instead of running
             // Wagyu twice (once on unsimplified world rings and again after).
-            if p.coalesced && t == VT_POLYGON && !o.fast {
+            if p.coalesced && t == VT_POLYGON && !o.as_needed_per_tile {
                 coalesce_polygon(&mut geom, false);
             }
 
@@ -780,7 +780,7 @@ fn simplify_and_scale(
             None
         };
 
-        coalesce_polygon(&mut geom, !ctx.o.fast);
+        coalesce_polygon(&mut geom, !ctx.o.as_needed_per_tile);
         if ctx.o.a(A_DEBUG_POLYGON) {
             check_polygon(&mut geom);
         }
@@ -1082,9 +1082,10 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
         let mut attribute_values: Vec<f64> = Vec::new();
         let mut attribute_values_increment: usize = 1;
 
-        // Under `--fast`, sample only features that survive tiny-polygon /
-        // small-line culling and the current threshold so threshold retries
-        // converge in 1-2 attempts instead of wading through already-culled features.
+        // Under `--as-needed-per-tile`, sample only features that survive
+        // tiny-polygon / small-line culling and the current threshold so
+        // threshold retries converge in 1-2 attempts instead of wading through
+        // already-culled features.
         let mut kept_gaps: Vec<u64> = Vec::new();
         let mut kept_gaps_increment: usize = 1;
         let mut kept_gaps_seq: usize = 0;
@@ -1122,7 +1123,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             ..Default::default()
         };
 
-        let can_pre_probe = o.fast
+        let can_pre_probe = o.as_needed_per_tile
             && postfilter.is_none()
             && o.mlt.is_none()
             && !o.a(A_DETECT_SHARED_BORDERS)
@@ -1325,7 +1326,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     let target = &mut layer.features[$w];
                     if t as i32 == VT_POINT || !line_is_too_small(g, z, line_detail) {
                         target.geometry.extend_from_slice(g);
-                        if o.fast {
+                        if o.as_needed_per_tile {
                             target.reduced = false;
                         }
                     }
@@ -1364,7 +1365,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                 } else if o.a(A_DROP_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
-                    if !o.fast {
+                    if !o.as_needed_per_tile {
                         add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
                     }
                     if gap < mingap && drop_unless_multiplier!() {
@@ -1372,7 +1373,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                 } else if z <= cluster_maxzoom && o.a(A_CLUSTER_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
-                    if !o.fast {
+                    if !o.as_needed_per_tile {
                         add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
                     }
                     if gap < mingap
@@ -1384,7 +1385,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                 } else if o.a(A_COALESCE_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
-                    if !o.fast {
+                    if !o.as_needed_per_tile {
                         add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
                     }
                     if gap < mingap
@@ -1395,7 +1396,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_DROP_SMALLEST_AS_NEEDED) {
-                    if !o.fast {
+                    if !o.as_needed_per_tile {
                         add_sample_to(&mut extents, extent, &mut extents_increment, seq);
                     }
                     if minextent != 0
@@ -1405,7 +1406,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_COALESCE_SMALLEST_AS_NEEDED) {
-                    if !o.fast {
+                    if !o.as_needed_per_tile {
                         add_sample_to(&mut extents, extent, &mut extents_increment, seq);
                     }
                     if minextent != 0
@@ -1417,7 +1418,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_DROP_FRACTION_AS_NEEDED) || o.p(P_DYNAMIC_DROP) {
-                    if !o.fast {
+                    if !o.as_needed_per_tile {
                         add_sample_to(
                             &mut drop_sequences,
                             drop_sequence,
@@ -1432,7 +1433,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         continue;
                     }
                 } else if o.a(A_COALESCE_FRACTION_AS_NEEDED) {
-                    if !o.fast {
+                    if !o.as_needed_per_tile {
                         add_sample_to(
                             &mut drop_sequences,
                             drop_sequence,
@@ -1489,7 +1490,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
 
                     if attr_valid {
-                        if !o.fast {
+                        if !o.as_needed_per_tile {
                             add_sample_to(
                                 &mut attribute_values,
                                 attr_numeric,
@@ -1563,7 +1564,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             let sfindex = f.index();
 
             if !geom.as_ref().map_or(c.geom_len == 0, |g| g.is_empty()) {
-                if o.fast
+                if o.as_needed_per_tile
                     && dropped == FEATURE_KEPT
                     && !(z <= cluster_maxzoom && cluster_distance != 0)
                 {
@@ -1777,7 +1778,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                                     |_, f2| {
                                         simplify_feature(ctx, f2, z, tx, ty, maxzoom, shared_nodes);
 
-                                        if o.fast {
+                                        if o.as_needed_per_tile {
                                             f2.reduced = true;
                                         } else if f2.t as i32 == VT_POLYGON {
                                             coalesce_polygon(&mut f2.geometry, false);
@@ -1845,7 +1846,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             collected_feature_count = collected_feature_count.wrapping_mul(skipped + kept) / kept;
         }
 
-        // Under `--fast`, detect clearly oversized tiles from a small sample
+        // Under `--as-needed-per-tile`, detect clearly oversized tiles from a small sample
         // before paying to simplify and Wagyu-clean every feature.
         let mut already_probed = false;
         if let Some((n1, s1, marginal, nonempty_ratio)) = overflow_probe {
@@ -2311,10 +2312,10 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             }
         }
 
-        // Under `--fast`, skip full LayerEnc building, MVT encoding, and gzip
+        // Under `--as-needed-per-tile`, skip full LayerEnc building, MVT encoding, and gzip
         // when the tile already exceeds the feature limit or a cheap two-point
         // marginal sample shows the compressed size is well above the byte limit.
-        if o.fast
+        if o.as_needed_per_tile
             && postfilter.is_none()
             && nonempty_features > 0
             && !(trying_to_stop_early && line_detail == first_detail)
@@ -2702,9 +2703,11 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             }
 
             // A tile that fits whatever zlib makes of it needs no zlib.
+            // Under `--as-needed-per-tile`, check the size limit on libdeflate
+            // bytes unless `--compression=zlib` asks for zlib streams.
             let gzipped = !o.p(P_TILE_COMPRESSION);
             let fits_anyway = gzipped
-                && !o.fast
+                && !o.as_needed_per_tile
                 && !o.zlib_tiles
                 && !too_many_bytes
                 && (o.p(P_KILOBYTE_LIMIT) || {
@@ -2716,7 +2719,11 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     adjusted.is_some_and(|a| a <= adjusted_max_tile_size)
                 });
             let compressed = if gzipped {
-                gzip(ctx, &pbf, o.fast || fits_anyway)
+                gzip(
+                    ctx,
+                    &pbf,
+                    !o.zlib_tiles && (o.as_needed_per_tile || fits_anyway),
+                )
             } else {
                 pbf
             };
@@ -2983,7 +2990,7 @@ fn sample_gzip_len(
     let len = if o.p(P_TILE_COMPRESSION) {
         pbf.len()
     } else {
-        crate::compress::gzip(&pbf, true).len()
+        crate::compress::gzip(&pbf, !ctx.o.zlib_tiles).len()
     };
     Some((sampled, len))
 }
@@ -3239,7 +3246,7 @@ fn retry_threshold(
             }
             *r.mingap_fraction = 0.80;
         }
-        let m = if o.fast && !r.kept_gaps.is_empty() {
+        let m = if o.as_needed_per_tile && !r.kept_gaps.is_empty() {
             let m_kept = choose_mingap(r.kept_gaps, step_keep, *r.mingap);
             if m_kept > *r.mingap {
                 m_kept
@@ -3281,7 +3288,7 @@ fn retry_threshold(
             }
             *r.minextent_fraction = 0.80;
         }
-        let m = if o.fast && !r.kept_extents.is_empty() {
+        let m = if o.as_needed_per_tile && !r.kept_extents.is_empty() {
             let m_kept = choose_minextent(r.kept_extents, step_keep, *r.minextent);
             if m_kept > *r.minextent {
                 m_kept
@@ -3325,7 +3332,7 @@ fn retry_threshold(
         }
 
         let desc = o.drop_by_attribute_descending;
-        let attr_samples = if o.fast {
+        let attr_samples = if o.as_needed_per_tile {
             &mut *r.kept_attribute_values
         } else {
             &mut *r.attribute_values
@@ -3344,7 +3351,7 @@ fn retry_threshold(
             }
         };
         let m = if !attr_samples.is_empty() {
-            let frac = if o.fast {
+            let frac = if o.as_needed_per_tile {
                 step_keep
             } else {
                 *r.minattribute_fraction
@@ -3402,7 +3409,7 @@ fn retry_threshold(
             }
             *r.mindrop_sequence_fraction = 0.80;
         }
-        let m = if o.fast && !r.kept_drop_sequences.is_empty() {
+        let m = if o.as_needed_per_tile && !r.kept_drop_sequences.is_empty() {
             let m_kept =
                 choose_mindrop_sequence(r.kept_drop_sequences, step_keep, *r.mindrop_sequence);
             if m_kept > *r.mindrop_sequence {

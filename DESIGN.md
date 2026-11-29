@@ -30,7 +30,7 @@ Measured from tippecanoe's own progress output:
 
 ## Principles
 
-1. **The same tiles, first.** In its default mode manby makes the tiles tippecanoe makes, for every option it supports, so the decoded output matches tippecanoe-rs exactly. The speed comes from how the work is done, not from changing what is computed. This keeps tippecanoe's 279 expected outputs and tippecanoe-rs as the referee while the engine underneath is replaced. Speedups that change the output are opt-in (see Fast mode) and are measured separately.
+1. **The same tiles, first.** In its default mode manby makes the tiles tippecanoe makes, for every option it supports, so the decoded output matches tippecanoe-rs exactly. The speed comes from how the work is done, not from changing what is computed. This keeps tippecanoe's 279 expected outputs and tippecanoe-rs as the referee while the engine underneath is replaced. Speedups that change the output are opt-in (see Thresholds per tile) and are measured separately.
 2. **A library first.** manby's own code has no global state and never exits the process. An `Options` value goes in and a `Result` comes out, so manby can run inside servers, other tools and, later, WebAssembly. The `manby` command is a thin layer that accepts tippecanoe's options.
 3. **Deterministic in parallel.** The output does not depend on the number of threads or on scheduling. Tiles are keyed by z/x/y, the features of a tile are always in the same order, and parallel work inside a tile is collected in order.
 4. **Memory first.** Features live in memory in compact fixed-size records. Inputs larger than memory can later move those arrays into memory-mapped files without changing the code that reads them.
@@ -95,16 +95,16 @@ The size limit is checked on the compressed size, so the size zlib makes at tipp
 
 libdeflate at its default level 6 makes smaller tiles than zlib -6 on all four benchmarks, by 0.1% (roads-z14), 1.1% (tracts-z12), 3.3% (tracts) and 4.1% (points), and is 1.8 to 4.5 times faster (`examples/compress_levels.rs` compares every level). So the tiles decode to exactly tippecanoe's, and the archives are smaller, but not byte for byte tippecanoe's. `--compression=zlib` stores every tile as zlib makes it, which makes tippecanoe's archive byte for byte, apart from the flag itself in the `generator_options` metadata.
 
-## Fast mode
-
-Opt-in changes that make different tiles, measured against the default mode for speed and for how close the tiles stay (tile sizes under the limits, features kept per zoom):
-- libdeflate's compressed size for the size limit, instead of zlib's.
-- Predicting each feature's share of the tile size and choosing the drop threshold in one pass, instead of encode-and-retry.
-- Reading the features of a low zoom tile in drop-priority order, so a zoom 0 tile touches only the features it keeps.
-
 ## Thresholds per tile
 
-`--as-needed-per-tile` keeps the thresholds each tile raised for itself, rather than folding the highest into its level's and making the level again. It is tippecanoe's `--force-feature-limit` for every `-as-needed` strategy, and it is how tylertoo fits its tiles. It is 1.1 to 1.2 times faster on the tracts and the points, and no faster on the roads. Most of what remains is the attempts at the tiles that are too big, each of which makes the tile again (99 attempts at the 52 tiles of z5 on the tracts at z7). Letting more zoom levels run ahead of the finished ones (`LOOKAHEAD` 64 instead of 3) saved 0.1 s of 1.8 there, as the low zoom tiles then share the threads, and was left out.
+`--as-needed-per-tile` keeps the thresholds each tile raised for itself, rather than folding the highest into its level's and making the level again. It is tippecanoe's `--force-feature-limit` for every `-as-needed` strategy, and it is how tylertoo fits its tiles. Since those tiles are already not tippecanoe's, `--as-needed-per-tile` also runs manby's faster fitting and polygon cleaning path:
+
+- libdeflate's compressed size for the size limit (unless `--compression=zlib` is set, which always compresses and checks with zlib).
+- Pre-probing oversized tiles from a small sample before simplifying and encoding every feature.
+- Sampling only surviving features when raising `-as-needed` thresholds so dense tiles converge in 1 to 2 retries instead of 4 to 8.
+- Single-pass Wagyu cleaning of coalesced polygons at tile scale rather than running Wagyu twice.
+
+`--fast` is kept only as a hidden deprecated no-op so existing scripts keep working.
 
 ## Supercluster (`src/ingest/supercluster.rs`)
 
@@ -200,4 +200,4 @@ The source package for CRAN, which `r/tools/cran.py` makes, has manby and the cr
 1. **Points.** GeoJSON points to PMTiles in the default mode, identical to tippecanoe on the points benchmark, at least 5 times faster.
 2. **Lines and polygons.** The tracts, tracts-z12 and roads-z14 benchmarks identical and at least 5 times faster, including coalescing and polygon cleaning.
 3. **Options.** Most of tippecanoe's options, MBTiles and directory output, FlatGeobuf and CSV input, most golden tests passing.
-4. **Beyond tippecanoe.** Fast mode, MapLibre Tiles (MLT) output, input through terrio (GeoPackage, GeoParquet, Shapefile), WebAssembly.
+4. **Beyond tippecanoe.** Per-tile thresholds, MapLibre Tiles (MLT) output, input through terrio (GeoPackage, GeoParquet, Shapefile), WebAssembly.

@@ -141,10 +141,11 @@ pub struct TileOptions {
     pub quiet: bool,
     /// Worker threads; 0 means one per available CPU.
     pub threads: usize,
-    /// Compress with libdeflate instead of zlib (different tiles).
-    pub fast: bool,
     /// `--as-needed-per-tile`: each tile keeps its own thresholds, and no
-    /// zoom level is made again (different tiles).
+    /// zoom level is made again. Also enables faster overflow probing,
+    /// surviving-feature retry sampling, libdeflate size checks (unless
+    /// `zlib_tiles`), and single-pass coalesced polygon cleaning (different
+    /// tiles from tippecanoe's).
     pub as_needed_per_tile: bool,
     /// Store every tile as zlib compresses it, as tippecanoe does.
     pub zlib_tiles: bool,
@@ -224,7 +225,6 @@ impl Default for TileOptions {
             temp_files: 4,
             quiet: true,
             threads: 0,
-            fast: false,
             as_needed_per_tile: false,
             zlib_tiles: false,
             progress: Progress::Off,
@@ -311,7 +311,6 @@ impl TileOptions {
             temp_files: (o.tippecanoe_cpus * 4).max(4),
             quiet: o.quiet,
             threads: o.threads,
-            fast: o.fast,
             as_needed_per_tile: o.as_needed_per_tile,
             zlib_tiles: o.zlib_tiles,
             progress: Progress::from_options(o),

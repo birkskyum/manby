@@ -18,7 +18,7 @@
 # DECODE: the tippecanoe-decode that compares the tiles (default: tippecanoe-rs's)
 # MANBY: the manby to test (default: target/release/manby)
 # ROUNDS: runs per program (default 3); the summary has their medians
-# MANBY_FLAGS: extra flags for manby only, such as --fast
+# MANBY_FLAGS: extra flags for manby only, such as --as-needed-per-tile
 # PAUSE: seconds to wait before each run, for the machine to cool down after
 #   the one before (default 0)
 # OUT: the directory for the tilesets (default: bench/out)

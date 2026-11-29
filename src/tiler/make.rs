@@ -873,11 +873,11 @@ fn add_tilestats(
 
 fn gzip(ctx: &Ctx<'_>, data: &[u8], libdeflate: bool) -> Vec<u8> {
     if !ctx.o.timing {
-        return crate::compress::gzip(data, libdeflate);
+        return ctx.gzip_memo.compress(data, libdeflate);
     }
     use std::sync::atomic::Ordering::Relaxed;
     let t = std::time::Instant::now();
-    let out = crate::compress::gzip(data, libdeflate);
+    let out = ctx.gzip_memo.compress(data, libdeflate);
     let c = &ctx.counters;
     c[1].fetch_add(1, Relaxed);
     c[2].fetch_add(data.len() as u64, Relaxed);

@@ -46,6 +46,9 @@ pub struct Ctx<'a> {
     pub helpers: Arc<Helpers>,
     /// The memory for tile data that waits: inputs, and tiles not written yet.
     pub rest: Arc<Rest>,
+    /// Bounded cache for repeated small tile payloads so identical tiles are
+    /// not gzip-compressed over and over.
+    pub gzip_memo: crate::compress::GzipMemo,
     /// For `TileOptions::timing`: attempts, compressions, bytes compressed
     /// and nanoseconds spent compressing.
     pub counters: [std::sync::atomic::AtomicU64; 4],
@@ -96,6 +99,7 @@ impl<'a> Ctx<'a> {
             value_num,
             helpers,
             rest: Rest::new(o.rest_memory),
+            gzip_memo: crate::compress::GzipMemo::new(),
             counters: Default::default(),
             failed: Default::default(),
             started: std::time::Instant::now(),

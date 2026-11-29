@@ -326,43 +326,50 @@ impl<'c> LayerEnc<'c> {
             i += 1;
         }
 
-        let encode = |f: &Feat, out: &mut Vec<u8>| -> Result<(), String> {
-            let tags = &self.tags[f.tags_start as usize..][..f.tags_len as usize];
-            let mut feature: Vec<u8> = Vec::with_capacity(16 + tags.len());
-            if f.t >= 0 {
-                field(&mut feature, 3, 0);
-                add_varint_to_buffer(&mut feature, f.t as i64 as u64);
-            }
-            if !tags.is_empty() {
-                let mut packed = Vec::with_capacity(tags.len() * 2);
-                for (j, &t) in tags.iter().enumerate() {
-                    let t = if j % 2 == 1 { mapping[t as usize] } else { t };
-                    add_varint_to_buffer(&mut packed, t as u64);
+        struct EncodeScratch {
+            feature: Vec<u8>,
+            packed: Vec<u8>,
+        }
+
+        let encode =
+            |f: &Feat, scratch: &mut EncodeScratch, out: &mut Vec<u8>| -> Result<(), String> {
+                let tags = &self.tags[f.tags_start as usize..][..f.tags_len as usize];
+                scratch.feature.clear();
+                if f.t >= 0 {
+                    field(&mut scratch.feature, 3, 0);
+                    add_varint_to_buffer(&mut scratch.feature, f.t as i64 as u64);
                 }
-                bytes_field(&mut feature, 2, &packed);
-            }
-            if f.has_id {
-                field(&mut feature, 1, 0);
-                add_varint_to_buffer(&mut feature, f.id);
-            }
-            let geometry = encode_geometry(geometries[f.geom as usize])?;
-            if !geometry.is_empty() {
-                let mut packed = Vec::with_capacity(geometry.len() * 2);
-                for g in geometry {
-                    add_varint_to_buffer(&mut packed, g as u64);
+                if !tags.is_empty() {
+                    scratch.packed.clear();
+                    for (j, &t) in tags.iter().enumerate() {
+                        let t = if j % 2 == 1 { mapping[t as usize] } else { t };
+                        add_varint_to_buffer(&mut scratch.packed, t as u64);
+                    }
+                    bytes_field(&mut scratch.feature, 2, &scratch.packed);
                 }
-                bytes_field(&mut feature, 4, &packed);
-            }
-            bytes_field(out, 2, &feature);
-            Ok(())
-        };
+                if f.has_id {
+                    field(&mut scratch.feature, 1, 0);
+                    add_varint_to_buffer(&mut scratch.feature, f.id);
+                }
+                scratch.packed.clear();
+                encode_geometry_into(geometries[f.geom as usize], &mut scratch.packed)?;
+                if !scratch.packed.is_empty() {
+                    bytes_field(&mut scratch.feature, 4, &scratch.packed);
+                }
+                bytes_field(out, 2, &scratch.feature);
+                Ok(())
+            };
 
         if self.feats.len() >= 16384 {
             let chunks: Vec<Result<Vec<u8>, String>> =
                 par_ranges(helpers, self.feats.len(), 8192, |r| {
-                    let mut out = Vec::new();
+                    let mut out = Vec::with_capacity(r.len() * 16);
+                    let mut scratch = EncodeScratch {
+                        feature: Vec::with_capacity(64),
+                        packed: Vec::with_capacity(64),
+                    };
                     for f in &self.feats[r] {
-                        encode(f, &mut out)?;
+                        encode(f, &mut scratch, &mut out)?;
                     }
                     Ok(out)
                 });
@@ -370,8 +377,13 @@ impl<'c> LayerEnc<'c> {
                 layer.extend_from_slice(&c?);
             }
         } else {
+            layer.reserve(self.feats.len() * 16);
+            let mut scratch = EncodeScratch {
+                feature: Vec::with_capacity(64),
+                packed: Vec::with_capacity(64),
+            };
             for f in &self.feats {
-                encode(f, &mut layer)?;
+                encode(f, &mut scratch, &mut layer)?;
             }
         }
 
@@ -380,61 +392,49 @@ impl<'c> LayerEnc<'c> {
     }
 }
 
-/// The geometry commands of a feature, as `MvtTile::encode` writes them.
-fn encode_geometry(geom: &DrawVec) -> Result<Vec<u32>, String> {
-    let mut geometry: Vec<u32> = Vec::with_capacity(geom.len() * 2 + 2);
-
+/// Encodes the geometry commands of a feature directly as packed varints into
+/// `out`, matching `MvtTile::encode` byte for byte without an intermediate Vec.
+fn encode_geometry_into(geom: &DrawVec, out: &mut Vec<u8>) -> Result<(), String> {
     let mut px: i64 = 0;
     let mut py: i64 = 0;
-    let mut cmd_idx: i32 = -1;
-    let mut cmd: i32 = -1;
-    let mut length: i32 = 0;
-
-    for g in geom {
-        let op = g.op as i32;
-
-        if op != cmd {
-            if cmd_idx >= 0 {
-                geometry[cmd_idx as usize] = ((length << 3) | (cmd & ((1 << 3) - 1))) as u32;
-            }
-
-            cmd = op;
-            length = 0;
-            cmd_idx = geometry.len() as i32;
-            geometry.push(0);
+    let mut i = 0;
+    while i < geom.len() {
+        let op = geom[i].op as i32;
+        let mut j = i + 1;
+        while j < geom.len() && geom[j].op as i32 == op {
+            j += 1;
         }
+        let length = (j - i) as i32;
+        let cmd_word = ((length << 3) | (op & ((1 << 3) - 1))) as u32;
+        add_varint_to_buffer(out, cmd_word as u64);
 
         if op == MVT_MOVETO || op == MVT_LINETO {
-            let dx = g.x - px;
-            let dy = g.y - py;
+            for g in &geom[i..j] {
+                let dx = g.x - px;
+                let dy = g.y - py;
 
-            if dx < i32::MIN as i64
-                || dx > i32::MAX as i64
-                || dy < i32::MIN as i64
-                || dy > i32::MAX as i64
-            {
-                return Err(format!(
-                    "Internal error: Geometry delta is too big: {},{}",
-                    dx, dy
-                ));
+                if dx < i32::MIN as i64
+                    || dx > i32::MAX as i64
+                    || dy < i32::MIN as i64
+                    || dy > i32::MAX as i64
+                {
+                    return Err(format!(
+                        "Internal error: Geometry delta is too big: {},{}",
+                        dx, dy
+                    ));
+                }
+
+                add_varint_to_buffer(out, encode_zigzag32(dx as i32) as u64);
+                add_varint_to_buffer(out, encode_zigzag32(dy as i32) as u64);
+
+                px = g.x;
+                py = g.y;
             }
-
-            geometry.push(encode_zigzag32(dx as i32));
-            geometry.push(encode_zigzag32(dy as i32));
-
-            px = g.x;
-            py = g.y;
-            length += 1;
-        } else if op == MVT_CLOSEPATH {
-            length += 1;
-        } else {
+        } else if op != MVT_CLOSEPATH {
             return Err("Internal error: corrupted geometry".to_string());
         }
+        i = j;
     }
 
-    if cmd_idx >= 0 {
-        geometry[cmd_idx as usize] = ((length << 3) | (cmd & ((1 << 3) - 1))) as u32;
-    }
-
-    Ok(geometry)
+    Ok(())
 }

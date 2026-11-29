@@ -23,6 +23,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -428,6 +430,20 @@ impl TileSink for PmtilesSink {
                         shard.data_into(&shard.contents[n as usize], spill, &mut buf)?;
                     }
                     this.file.write_all_at(&buf, at)?;
+                    #[cfg(target_os = "linux")]
+                    {
+                        // SAFETY: `this.file` is an open file descriptor and
+                        // `SYNC_FILE_RANGE_WRITE` only starts async writeback
+                        // without blocking or mutating process memory.
+                        unsafe {
+                            libc::sync_file_range(
+                                this.file.as_raw_fd(),
+                                at as libc::off64_t,
+                                buf.len() as libc::off64_t,
+                                libc::SYNC_FILE_RANGE_WRITE,
+                            );
+                        }
+                    }
                     if show {
                         let done = done_pieces.fetch_add(1, Ordering::Relaxed) + 1;
                         phase.percent("Writing PMTiles", done as f64 / total_pieces as f64);

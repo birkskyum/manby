@@ -6,17 +6,13 @@
 [![Homebrew](https://img.shields.io/badge/homebrew-birkskyum%2Ftap-orange)](https://github.com/birkskyum/homebrew-tap)
 [![release](https://img.shields.io/github/v/release/birkskyum/manby)](https://github.com/birkskyum/manby/releases)
 
-manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and from DuckDB queries and data frames in Python and R. It makes the same tiles as [tippecanoe](https://github.com/felt/tippecanoe), ten to twenty times faster on macOS and Linux, more where tippecanoe's disk slows it down. `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
+manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and DuckDB queries and data frames in Python and R. It takes [tippecanoe](https://github.com/felt/tippecanoe)'s options and makes the same tiles, ten to twenty times faster on macOS and Linux (up to 48 times where tippecanoe's disk slows it down). `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
 
-The `manby` command takes tippecanoe's options:
+[Documentation](https://birkskyum.github.io/manby/) · [Benchmarks](https://birkskyum.github.io/manby/reference/benchmarks/) · [Why manby?](https://birkskyum.github.io/manby/why/) · [Options](https://birkskyum.github.io/manby/reference/options/) · [Rust API](https://docs.rs/manby)
 
 ```sh
 manby -zg --drop-densest-as-needed -o places.pmtiles places.geojson
 ```
-
-`--largest-maximum-zoom-guess=14` chooses the maximum zoom as `-zg` does, but no higher than 14.
-
-The [site](https://birkskyum.github.io/manby/) has the guides.
 
 ## Install
 
@@ -34,9 +30,18 @@ manby runs on macOS, Linux and Windows.
 
 cargo builds it without MapLibre Tiles and URLs; `--features remote` adds URLs on Rust 1.90, and `--features mlt` adds MapLibre Tiles on Rust 1.98.
 
+## Direct inputs and object storage
+
+manby reads GeoParquet, Arrow, GeoPackage and Shapefile directly with automatic CRS reprojection, and fetches only the overlapping row groups of remote GeoParquet from `s3://`, `gs://`, `az://` and `https://` URLs. See [GeoParquet, Arrow and object storage](https://birkskyum.github.io/manby/guides/geoparquet/) and [Shapefile, GeoPackage and GDAL](https://birkskyum.github.io/manby/guides/other-formats/).
+
+```sh
+manby -zg --drop-densest-as-needed --bbox=13.08,52.33,13.76,52.68 -o berlin.pmtiles \
+  's3://overturemaps-us-west-2/release/2026-10-21.0/theme=places/type=place/*'
+```
+
 ## From Python and R
 
-From Python, a DuckDB query streams to manby in Arrow batches.
+From Python, a DuckDB query streams to manby in Arrow batches, alongside GeoDataFrames and Polars or PyArrow tables ([From Python](https://birkskyum.github.io/manby/guides/python/)).
 
 ```python
 import duckdb, manby
@@ -45,17 +50,32 @@ places = duckdb.sql("SELECT name, geometry FROM 'places.parquet' WHERE country =
 manby.tile(places, "places.pmtiles", maximum_zoom="g", drop_densest_as_needed=True)
 ```
 
-The R package tiles sf data frames and DuckDB tables the same way, also in webR, in the browser. `manby serve` serves tilesets with a map of them, and `manby stats` reports their tiles' sizes, from the command line, R or Python.
+The R package tiles `sf` data frames, DuckDB tables and Arrow streams the same way, including in webR in the browser ([From R](https://birkskyum.github.io/manby/guides/r/)).
 
 ```r
 manby::tile(sf::st_read("places.gpkg"), "places.pmtiles", maximum_zoom = "g", drop_densest_as_needed = TRUE)
 ```
 
-## Speed
+## Beyond tippecanoe
 
-Against tippecanoe 2.82.0 itself, the C++ built with its own Makefile, writing PMTiles. Each figure is the median of three runs, and memory is peak resident memory. tippecanoe's runs and manby's come from separate sessions on the same machine, since tippecanoe's do not change with manby's version.
+- **MapLibre Tiles (`--tile-format=mlt`).** Writes [MapLibre Tiles](https://maplibre.org/maplibre-tile-spec/), 2 to 45% smaller than MVT, into PMTiles, MBTiles or a directory; included in Homebrew, pip, uv and release binaries ([guide](https://birkskyum.github.io/manby/guides/mlt/)).
+- **Per-tile fitting (`--as-needed-per-tile`).** Fits each tile's size limit on its own without remaking zoom levels, keeping more detail in sparse tiles and running faster on dense data (0.75 s on the census tracts, 1.46 s on 4 million points on a Mac) at the cost of non-tippecanoe tiles and higher peak memory ([guide](https://birkskyum.github.io/manby/guides/per-tile/)).
+- **H3 hexagons (`--h3`).** Bins points into H3 hexagons below a base zoom with counts, accumulated attributes, medians and categories ([guide](https://birkskyum.github.io/manby/guides/h3/)).
+- **Supercluster (`--supercluster`).** Clusters points with MapLibre's Supercluster algorithm, including `cluster_expansion_zoom` ([guide](https://birkskyum.github.io/manby/guides/supercluster/)).
+- **Sharded builds (`--shard` and `manby merge`).** Splits a tileset across machines and merges the parts byte for byte ([guide](https://birkskyum.github.io/manby/guides/shards/)).
+- **Inspect and preview (`manby serve`, `manby stats`).** Serves PMTiles, MBTiles or tile directories on a local MapLibre map, and reports tile sizes and feature counts from the CLI, Python or R ([guide](https://birkskyum.github.io/manby/guides/serve/)).
 
-On macOS, on an Apple M5 Max with 18 cores and 128 GB:
+```sh
+manby -zg --drop-densest-as-needed --tile-format=mlt -o places.pmtiles places.geojson
+manby -z14 --h3 --accumulate-attribute=capacity:sum -o plants.pmtiles plants.parquet
+manby serve places.pmtiles --open
+```
+
+## Benchmarks
+
+Against tippecanoe 2.82.0 (C++ built with its own Makefile), writing PMTiles with the same tiles. Medians of three runs; memory is peak resident memory. Full charts, methodology and caveats are on the [benchmarks page](https://birkskyum.github.io/manby/reference/benchmarks/) and in [`bench/`](https://github.com/birkskyum/manby/tree/main/bench).
+
+On macOS (Apple M5 Max, 18 cores, 128 GB):
 
 | Benchmark | tippecanoe | manby | |
 | --- | --- | --- | --- |
@@ -67,7 +87,7 @@ On macOS, on an Apple M5 Max with 18 cores and 128 GB:
 | 85,186 census tracts at `-z12`, 312,073 tiles | 46.6 s, 566 MB | 2.98 s, 478 MB | 15.6x |
 | 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 24.8 s, 554 MB | 2.01 s, 519 MB | 12.3x |
 
-On Linux, on a Lenovo Yoga Slim 7x with a Snapdragon X Elite (12 cores, 32 GB), running Arch Linux ARM:
+On Linux (Lenovo Yoga Slim 7x, Snapdragon X Elite, 12 cores, 32 GB, Arch Linux ARM):
 
 | Benchmark | tippecanoe | manby | |
 | --- | --- | --- | --- |
@@ -79,21 +99,7 @@ On Linux, on a Lenovo Yoga Slim 7x with a Snapdragon X Elite (12 cores, 32 GB), 
 | 85,186 census tracts at `-z12`, 312,073 tiles | 196.8 s, 456 MB | 5.26 s, 500 MB | 37.4x |
 | 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 36.1 s, 451 MB | 3.60 s, 522 MB | 10.0x |
 
-On this machine tippecanoe uses 8 of the 12 cores, since it rounds its thread count down to a power of 2, which keeps its memory low, while manby uses all 12. tippecanoe is slow on the runs with many tiles here because it writes PMTiles by way of a SQLite database next to the output, on a btrfs filesystem that compresses with zstd. With the output in memory instead, roads take it 27 s rather than 59. The kernel also backs memory with 2 MB pages wherever it can (transparent huge pages set to `always`, as Arch sets them), and the Linux arm64 release binary uses 64 KB jemalloc pages for 64 KB-page kernels, which together put manby's peak memory slightly above tippecanoe's here. `bench/` has the data, the scripts and how the Linux numbers were made.
-
-For every run the tiles decode to exactly what tippecanoe makes, with one exception. tippecanoe's arm64 builds, from Apple's clang on macOS and from GCC on Linux, fuse multiplications and additions where its x86-64 build does not, and that changes a few tiles near the size limit. On these benchmarks it changes only the census tracts at `-zg`, here and 20 times over below. In the tracts, the zoom 0 tile comes out 6 bytes smaller compressed, so that tippecanoe's retry keeps other features. manby makes the same tiles on macOS and Linux alike, the tiles of tippecanoe's x86-64 build. Built for x86-64, or on arm64 with `-ffp-contract=off`, tippecanoe makes manby's tiles on the tracts too.
-
-[tippecanoe-rs](crates/tippecanoe-rs), the faithful Rust port that manby takes tippecanoe's algorithms from, runs at about the speed of the C++. So porting tippecanoe to Rust is not what makes manby fast. Doing the work differently is.
-
-The archives are not tippecanoe's byte for byte, and a little smaller. zlib's exact output decides which features a tile keeps only when the tile could be near the size limit. Every other tile is compressed with libdeflate, which is faster and compresses tiles better. `--compression=zlib` compresses every tile with zlib, as tippecanoe does, for the same archive bytes.
-
-## How
-
-tippecanoe spends most of its time waiting on itself rather than computing. It works through the low zoom levels one tile per thread, rebuilds oversized tiles by reading their features back from compressed temporary files, finishes each zoom level before starting the next, and writes PMTiles by way of a SQLite database. manby keeps the features in memory, sorted once, walks the tile pyramid in parallel on every core, splits big tiles across threads, retries oversized tiles on data already in memory, and writes PMTiles directly. The geometry algorithms are tippecanoe's own, by way of tippecanoe-rs, which is why the tiles come out the same. [DESIGN.md](DESIGN.md) has the measurements and the architecture.
-
-## Memory
-
-In default mode, manby's peak memory is below tippecanoe's on every macOS benchmark, and near tippecanoe's on the 12-core Linux machine where tippecanoe rounds down to 8 cores. For inputs larger than memory, `--memory-budget` bounds it (default: half of the memory available at start, respecting Linux cgroup limits, capped at half of physical memory). Past the budget, the features and the tile data live in an unlinked temporary file in the `-t` directory, mapped into memory, laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. `bench/large.sh` tiles inputs several times larger than a 1 GB budget, once each:
+Inputs larger than memory stay near `--memory-budget` by spilling to temporary files (`bench/large.sh`, once each; [Inputs larger than memory](https://birkskyum.github.io/manby/guides/memory/)):
 
 | Input | System | tippecanoe | manby, `--memory-budget=1G` |
 | --- | --- | --- | --- |
@@ -102,43 +108,13 @@ In default mode, manby's peak memory is below tippecanoe's on every macOS benchm
 | The census tracts 20 times over (3 GB), `-zg --coalesce-densest-as-needed` | macOS | 564 s, 4,810 MB | 137 s, 1,022 MB |
 | | Linux | 854 s, 3,730 MB | 269 s, 1,206 MB |
 
-## Joining tilesets
+On Linux, tippecanoe rounds 12 cores down to 8 (keeping its memory low) and writes PMTiles through SQLite on compressed btrfs (making tile-heavy runs slower), while Arch's transparent huge pages (`always`) and 64 KB jemalloc pages add to manby's peak memory. For every run, the decoded tiles match tippecanoe's x86-64 output (`--compression=zlib` matches archive bytes too; see [Differences from tippecanoe](https://birkskyum.github.io/manby/reference/differences/)).
 
-`manby join` takes tile-join's options, prints its messages, exits as it does, and makes the same tiles, with their features in the same order. It merges tilesets, joins attributes from a CSV file, filters and renames layers, filters features, overzooms, and converts between MBTiles, PMTiles and directories:
-
-```sh
-manby join -o merged.pmtiles roads.pmtiles places.mbtiles
-manby join -c tracts.csv -o joined.pmtiles tracts.pmtiles
-```
-
-`manby tile-join` works too. Under the name `tile-join`, a link to it for example, manby is tile-join, so it can take its place.
-
-On the same machines, median of three runs, against tile-join 2.82.0, the C++. For every run the tiles decode to exactly what tile-join makes.
-
-| Benchmark | System | tile-join | manby join | |
-| --- | --- | --- | --- | --- |
-| The tracts at `-z12` (312,073 tiles) copied to PMTiles | macOS | 21.9 s, 589 MB | 0.63 s, 161 MB | 34.8x |
-| | Linux | 24.2 s, 461 MB | 1.17 s, 196 MB | 20.7x |
-| The same, to MBTiles | macOS | 16.6 s, 560 MB | 1.19 s, 380 MB | 13.9x |
-| | Linux | 20.4 s, 463 MB | 1.36 s, 383 MB | 15.0x |
-| The same tracts joined to a CSV keyed on `GEOID` | macOS | 22.6 s, 652 MB | 1.09 s, 296 MB | 20.7x |
-| | Linux | 25.9 s, 556 MB | 2.10 s, 327 MB | 12.3x |
-| The points and the tracts, both `-zg`, merged to PMTiles | macOS | 1.20 s, 701 MB | 0.38 s, 269 MB | 3.2x |
-| | Linux | 1.62 s, 573 MB | 0.78 s, 269 MB | 2.1x |
-| The same, to MBTiles | macOS | 1.15 s, 707 MB | 0.40 s, 273 MB | 2.9x |
-| | Linux | 1.51 s, 567 MB | 0.76 s, 274 MB | 2.0x |
-| Counties at `-z5` and tracts at `-z9`, with `--overzoom` | macOS | 3.87 s, 592 MB | 0.39 s, 182 MB | 9.9x |
-| | Linux | 5.99 s, 440 MB | 0.64 s, 231 MB | 9.4x |
-
-The merges spend most of their time on a hundred tiles near the 500 KB limit, which manby join, like tile-join, has to compress with zlib to check their size. `bench/join.sh` has the benchmarks.
-
-tile-join decodes each tile into layers that each allocate a megabyte of hash tables, does its overzooming one tile at a time, compresses every tile with zlib, and writes PMTiles by way of a SQLite database. manby join keeps tile-join's order of input tiles and its metadata, does the work on the tiles on every core without those tables, keeps the compression of tiles it does not change, and writes PMTiles directly. [DESIGN.md](DESIGN.md) has the details.
-
-Where several inputs have a tile at the same z/x/y, tile-join appends their features in the order of the tiles' stored bytes. manby compresses most tiles with libdeflate, whose bytes sort differently from zlib's, so for tilesets that manby made, manby join compares tiles by the bytes zlib makes of them, which are tippecanoe's. So manby and then manby join make the tiles that tippecanoe and then tile-join make, with the tiles of tippecanoe's x86-64 build as above. tile-join itself, run on manby's tilesets, can order the features of those shared tiles differently. Tilesets that manby made with `--compression=zlib` are joined the same way by both.
+manby keeps features in memory sorted once, tiles the pyramid in parallel on every core, retries oversized tiles in memory, and writes PMTiles directly. Its faithful Rust port [tippecanoe-rs](https://github.com/birkskyum/manby/tree/main/crates/tippecanoe-rs) runs at C++ speed, so the speedup comes from how the work is scheduled rather than the language ([How it works](https://birkskyum.github.io/manby/reference/how/), [DESIGN.md](https://github.com/birkskyum/manby/blob/main/DESIGN.md)).
 
 ## tippecanoe's other programs
 
-manby also runs tippecanoe's smaller programs, as tippecanoe-rs has them, so one program does all of tippecanoe's work:
+One binary replaces all six of tippecanoe's programs (as subcommands or through symlinks named after them):
 
 | tippecanoe | manby |
 | --- | --- |
@@ -149,58 +125,23 @@ manby also runs tippecanoe's smaller programs, as tippecanoe-rs has them, so one
 | `tippecanoe-overzoom` | `manby overzoom` |
 | `tippecanoe-json-tool` | `manby json-tool` |
 
-Each program's own name works as the subcommand too (`manby tippecanoe-decode`), and under that name, through a link, manby is that program, so links named after all six make manby a drop-in replacement for tippecanoe. The tiling and joining are manby's own, since that is where the time goes, and so is overzooming, for its feature filters (below). Decoding, enumerating and json-tool are tippecanoe-rs's code and run at its speed.
+`manby join` makes tile-join's tiles 2 to 35 times faster ([Joining tilesets](https://birkskyum.github.io/manby/guides/join/)), and feature filters (`-j`, `-J`) add `like`, `ilike` and `intersects` ([tippecanoe's other programs](https://birkskyum.github.io/manby/guides/programs/)).
 
-Feature filters (`-j`, `-J`) take tippecanoe's expressions and three more. `["like", key, pattern]` is SQL's LIKE, with `%` for any run of characters and `_` for any one, and `["ilike", key, pattern]` ignores case; `!like` and `!ilike` are their negations, and a number or boolean is matched as its text. In `manby overzoom`, `["intersects", geometry]` keeps features that share a point with a GeoJSON Polygon or MultiPolygon in longitude and latitude, as clipped to the new tile.
+```sh
+manby join -o merged.pmtiles roads.pmtiles places.mbtiles
+manby join -c tracts.csv -o joined.pmtiles tracts.pmtiles
+```
 
-To tile an input file named like a subcommand, such as `decode`, write it as `./decode`.
-
-## Building and testing
-
-manby uses tippecanoe-rs, in `crates/tippecanoe-rs`, as a library. The port has tippecanoe's six programs, built with `cargo build --release -p tippecanoe-rs`, and runs tippecanoe's test suite against them with `make -C crates/tippecanoe-rs test`.
+## Building, testing and Rust library
 
 ```sh
 cargo build --release
 make test
 ```
 
-`make test` runs the unit tests and tippecanoe's own test suite with manby in place of tippecanoe, from GeoJSON input and again from Geobuf input. All 188 of tippecanoe's expected outputs match, and the tests of tippecanoe's other programs pass with manby as each of them.
+`make test` runs the unit tests and tippecanoe's own test suite against manby, from GeoJSON and again from Geobuf. All 188 of tippecanoe's expected outputs match, and the tests of tippecanoe's other programs pass.
 
-manby is a library first. `manby::run(&Options)` reads, tiles and writes a tileset and returns an error instead of exiting, `manby::join(&JoinOptions)` joins tilesets, and the commands are thin layers over them. The options are tippecanoe's, from a command line or as fields, and [docs.rs](https://docs.rs/manby) has the API.
-
-## MapLibre Tiles
-
-`--tile-format=mlt` writes [MapLibre Tiles](https://maplibre.org/maplibre-tile-spec/) instead of Mapbox Vector Tiles, with the same features, into PMTiles, MBTiles or a directory. The tiles are 2 to 45% smaller than MVT on the benchmarks, and MapLibre GL JS 5.12 and later reads them from a vector source with `encoding: "mlt"`.
-
-```sh
-manby -zg --drop-densest-as-needed --tile-format=mlt -o places.pmtiles places.geojson
-```
-
-The wheels and the release binaries write MLT. The encoder, mlt-core, needs Rust 1.98, so from source MLT output is a cargo feature, `cargo +1.98.1 build --release --features mlt`.
-
-DESIGN.md describes the choices behind the tiles, and `make test-golden-mlt` checks them against the MVT tiles of the same runs.
-
-## Fitting each tile on its own
-
-When a tile is too big, tippecanoe raises its threshold for dropping, coalescing or clustering until it fits, then makes the whole zoom level again with the highest threshold any tile needed. With `--as-needed-per-tile`, each tile keeps the threshold it needed and no zoom level is made again; because the tiles are not tippecanoe's, manby also checks size limits on libdeflate bytes (unless `--compression=zlib`), pre-probes oversized tiles from a sample, and cleans coalesced polygons in one pass. Sparse tiles keep more features (68,220 tract polygons at z5 rather than 17,094 at `-zg`), density can shift at tile edges, and peak memory is higher than default mode (taking the census tracts from 2.01 s / 519 MB to 0.75 s / 633 MB, and 4 million points from 3.10 s / 1,128 MB to 1.46 s / 1,115 MB on a Mac).
-
-## Clusters as MapLibre makes them
-
-`--supercluster` clusters each layer's points with Supercluster 8's algorithm, as a MapLibre GeoJSON source with `cluster: true` does, and writes the clusters into the tiles with Supercluster's properties (`cluster`, `cluster_id`, `point_count`, `point_count_abbreviated`) and `cluster_expansion_zoom`, the zoom a click on a cluster can zoom to. At each zoom the tiles hold what Supercluster has at that zoom, which `tests/supercluster.rs` checks against Supercluster itself.
-
-```sh
-manby -z14 --supercluster -o places.pmtiles places.geojson
-```
-
-## Builds split across machines
-
-`--shard I/N` makes part `I` of `N` of a tileset, so the parts can run on different machines at once, and `manby merge` puts them together as the whole run makes them, byte for byte. Each shard reads all of the input and makes the tiles below its share of the pivot zoom's tiles (zoom 6 unless `--shard-zoom` says), and shard 0 also makes the zooms above. At the pivot zoom and below, a zoom that an `-as-needed` option makes again with a stricter threshold is made again only for the shard's own tiles, and the merge lists such zooms. With `--as-needed-per-tile` there are none.
-
-```sh
-manby -z12 --drop-densest-as-needed --shard 0/2 -o part-0.pmtiles areas.geojsonl
-manby -z12 --drop-densest-as-needed --shard 1/2 -o part-1.pmtiles areas.geojsonl
-manby merge -o areas.pmtiles part-0.pmtiles part-1.pmtiles
-```
+manby is also a Rust library: `manby::run(&Options)` and `manby::join(&JoinOptions)` return results without exiting the process ([From Rust](https://birkskyum.github.io/manby/guides/rust/), [docs.rs](https://docs.rs/manby)).
 
 ## Thanks
 
@@ -208,4 +149,4 @@ manby is built on tippecanoe. [Erica Fischer](https://github.com/e-n-f) started 
 
 ## License
 
-BSD 2-Clause, see [LICENSE.md](LICENSE.md).
+BSD 2-Clause, see [LICENSE.md](https://github.com/birkskyum/manby/blob/main/LICENSE.md).

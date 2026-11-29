@@ -128,6 +128,16 @@ impl RingManager {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.children.clear();
+        self.all_points.clear();
+        self.hot_pixels.clear();
+        self.current_hp_itr = 0;
+        self.points.clear();
+        self.rings.clear();
+        self.index = 0;
+    }
+
     pub fn recalculate_stats(&mut self, r: RingPtr) {
         let ring = &mut self.rings[r];
         if ring.points != NIL {

@@ -67,23 +67,133 @@ fn near(a: Point, b: Point, p: Point) -> bool {
     (0..4).any(|i| touch(a, b, c[i], c[(i + 1) % 4]))
 }
 
+/// Strips consecutive duplicate vertices and strictly-collinear forward
+/// vertices (`cross(a, b, c) == 0 && dot(b - a, c - b) > 0`), matching
+/// `build_edge_list` before snap rounding. Returns false on 180-degree spikes,
+/// unclosed/degenerate rings, or rings exceeding `MAX_POINTS`.
+fn clean_collinear_ring(ring: &[Point], out: &mut Vec<Point>) -> bool {
+    if ring.len() < 4 || ring[0] != ring[ring.len() - 1] {
+        return false;
+    }
+    out.clear();
+    let raw = &ring[..ring.len() - 1];
+    out.reserve(raw.len());
+    for &pt in raw {
+        if out.last() != Some(&pt) {
+            out.push(pt);
+        }
+    }
+    while out.len() > 1 && out.last() == out.first() {
+        out.pop();
+    }
+    if out.len() < 3 {
+        return false;
+    }
+
+    let mut write = 0usize;
+    for i in 0..out.len() {
+        let c = out[i];
+        while write >= 2 {
+            let a = out[write - 2];
+            let b = out[write - 1];
+            if cross(a, b, c) == 0 {
+                let dot = (b.x - a.x) as i128 * (c.x - b.x) as i128
+                    + (b.y - a.y) as i128 * (c.y - b.y) as i128;
+                if dot <= 0 {
+                    return false;
+                }
+                write -= 1;
+            } else {
+                break;
+            }
+        }
+        out[write] = c;
+        write += 1;
+    }
+    out.truncate(write);
+
+    loop {
+        let n = out.len();
+        if n < 3 {
+            return false;
+        }
+        if cross(out[n - 2], out[n - 1], out[0]) == 0 {
+            let (a, b, c) = (out[n - 2], out[n - 1], out[0]);
+            let dot = (b.x - a.x) as i128 * (c.x - b.x) as i128
+                + (b.y - a.y) as i128 * (c.y - b.y) as i128;
+            if dot <= 0 {
+                return false;
+            }
+            out.pop();
+            continue;
+        }
+        if cross(out[n - 1], out[0], out[1]) == 0 {
+            let (a, b, c) = (out[n - 1], out[0], out[1]);
+            let dot = (b.x - a.x) as i128 * (c.x - b.x) as i128
+                + (b.y - a.y) as i128 * (c.y - b.y) as i128;
+            if dot <= 0 {
+                return false;
+            }
+            out.remove(0);
+            continue;
+        }
+        break;
+    }
+
+    out.len() >= 3 && out.len() <= MAX_POINTS
+}
+
+fn ring_start_index(p: &[Point], min_y: i64, positive: bool) -> Option<usize> {
+    let n = p.len();
+    let mut lowest = (0..n).filter(|&k| p[k].y == min_y);
+    let first = lowest.next()?;
+    match (lowest.next(), lowest.next()) {
+        (None, _) => Some(first),
+        (Some(second), None) if positive => Some(if p[second].x > p[first].x {
+            second
+        } else {
+            first
+        }),
+        _ => None,
+    }
+}
+
+fn rotate_closed_ring(p: &[Point], start: usize) -> Vec<Point> {
+    let mut out = Vec::with_capacity(p.len() + 1);
+    out.extend_from_slice(&p[start..]);
+    out.extend_from_slice(&p[..start]);
+    out.push(p[start]);
+    out
+}
+
 /// The union of a single closed ring with positive fill, as the sweep makes
 /// it, if the ring is simple enough to tell without the sweep.
 pub fn union_of_simple_ring(ring: &[Point]) -> Option<MultiPolygon> {
-    if ring.len() < 4 || ring.len() > MAX_POINTS + 1 || ring[0] != ring[ring.len() - 1] {
+    if ring.len() < 4 || ring[0] != ring[ring.len() - 1] {
         return None;
     }
-    let p = &ring[..ring.len() - 1];
+    let mut cleaned_buf = Vec::new();
+    let p: &[Point] = if ring.len() <= MAX_POINTS + 1
+        && (0..ring.len() - 1).all(|i| {
+            let m = ring.len() - 1;
+            let (a, b, c) = (ring[(i + m - 1) % m], ring[i], ring[(i + 1) % m]);
+            a != b && cross(a, b, c) != 0
+        }) {
+        &ring[..ring.len() - 1]
+    } else {
+        if !clean_collinear_ring(ring, &mut cleaned_buf) {
+            return None;
+        }
+        &cleaned_buf
+    };
     let n = p.len();
 
     let mut min_y = i64::MAX;
     let mut max_y = i64::MIN;
     let mut area: i128 = 0;
     for i in 0..n {
-        let (a, b, c) = (p[(i + n - 1) % n], p[i], p[(i + 1) % n]);
-        if a == b || cross(a, b, c) == 0 {
-            return None;
-        }
+        let b = p[i];
+        let c = p[(i + 1) % n];
         min_y = min_y.min(b.y);
         max_y = max_y.max(b.y);
         area += b.x as i128 * c.y as i128 - c.x as i128 * b.y as i128;
@@ -100,25 +210,8 @@ pub fn union_of_simple_ring(ring: &[Point]) -> Option<MultiPolygon> {
         return None;
     }
 
-    let mut lowest = (0..n).filter(|&k| p[k].y == min_y);
-    let first = lowest.next()?;
-    let start = match (lowest.next(), lowest.next()) {
-        (None, _) => first,
-        (Some(second), None) => {
-            if p[second].x > p[first].x {
-                second
-            } else {
-                first
-            }
-        }
-        _ => return None,
-    };
-
-    let mut out = Vec::with_capacity(n + 1);
-    out.extend_from_slice(&p[start..]);
-    out.extend_from_slice(&p[..start]);
-    out.push(p[start]);
-    let result = vec![vec![out]];
+    let start = ring_start_index(p, min_y, true)?;
+    let result = vec![vec![rotate_closed_ring(p, start)]];
 
     #[cfg(debug_assertions)]
     {
@@ -437,5 +530,44 @@ mod tests {
                 "mismatch on case {case} (n={n}): strips={strips}, quad={quad}"
             );
         }
+    }
+
+    #[test]
+    fn collinear_vertices_take_shortcut_and_match_wagyu() {
+        let sq_collinear = vec![
+            Point::new(0, 0),
+            Point::new(50, 0),
+            Point::new(100, 0),
+            Point::new(100, 30),
+            Point::new(100, 100),
+            Point::new(0, 100),
+            Point::new(0, 40),
+            Point::new(0, 0),
+        ];
+        assert!(union_of_simple_ring(&sq_collinear).is_some());
+
+        // Seam-wrapping collinear point at index 0.
+        let seam = vec![
+            Point::new(50, 0),
+            Point::new(100, 0),
+            Point::new(100, 100),
+            Point::new(0, 100),
+            Point::new(0, 0),
+            Point::new(50, 0),
+        ];
+        assert!(union_of_simple_ring(&seam).is_some());
+
+        // 180-degree spike must fall back to full Wagyu.
+        let spike = vec![
+            Point::new(0, 0),
+            Point::new(100, 0),
+            Point::new(100, 100),
+            Point::new(50, 100),
+            Point::new(50, 150),
+            Point::new(50, 100),
+            Point::new(0, 100),
+            Point::new(0, 0),
+        ];
+        assert!(union_of_simple_ring(&spike).is_none());
     }
 }

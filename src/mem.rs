@@ -388,7 +388,7 @@ fn windows_available_memory() -> Option<u64> {
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use tippecanoe::errors::{EXIT_OPEN, EXIT_READ, EXIT_WRITE};
@@ -400,10 +400,16 @@ use crate::buf::Buf;
 /// How many bytes a spool collects in one buffer.
 const REGION: usize = 256 << 10;
 /// Writers go to one of this many buffers, by thread.
-const SPOOL_SHARDS: usize = 8;
+const SPOOL_SHARDS: usize = 16;
 /// Regions read back from the file that a spool keeps for the next reads.
-const CACHED: usize = 64;
+const CACHED: usize = 32;
 const NO_SHARD: u32 = u32::MAX;
+
+static NEXT_SPOOL_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_SPOOL_SHARD: usize = NEXT_SPOOL_SHARD.fetch_add(1, Ordering::Relaxed) % SPOOL_SHARDS;
+}
 
 /// How many bytes of data at rest may stay in memory; the rest goes to
 /// temporary files.
@@ -458,7 +464,8 @@ pub struct Spool {
     kept_bytes: AtomicU64,
     /// Regions in the file, by start, with their lengths.
     written: RwLock<BTreeMap<u64, usize>>,
-    cache: Mutex<Vec<(u64, Arc<Vec<u8>>)>>,
+    has_written: AtomicBool,
+    cache: RwLock<Vec<(u64, Arc<Vec<u8>>)>>,
 }
 
 /// A region being filled.
@@ -478,7 +485,8 @@ impl Spool {
             kept: RwLock::new(BTreeMap::new()),
             kept_bytes: AtomicU64::new(0),
             written: RwLock::new(BTreeMap::new()),
-            cache: Mutex::new(Vec::new()),
+            has_written: AtomicBool::new(false),
+            cache: RwLock::new(Vec::new()),
         })
     }
 
@@ -492,14 +500,16 @@ impl Spool {
     /// Keeps a full region in memory if there is room, or writes it out.
     fn retire(&self, start: u64, buf: Vec<u8>) -> crate::Result<()> {
         if self.rest.take(buf.capacity()) {
-            self.kept_bytes.fetch_add(buf.capacity() as u64, Relaxed);
+            let cap = buf.capacity() as u64;
             self.kept.write().unwrap().insert(start, buf);
+            self.kept_bytes.fetch_add(cap, Ordering::Release);
             return Ok(());
         }
         self.file()?
             .write_all_at(&buf, start)
             .map_err(|e| Error::new(EXIT_WRITE, format!("{}: {}", self.dir.display(), e)))?;
         self.written.write().unwrap().insert(start, buf.len());
+        self.has_written.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -514,8 +524,8 @@ impl Spool {
         if len >= REGION / 4 {
             let at = self.len.fetch_add(len as u64, Relaxed);
             if self.rest.take(len) {
-                self.kept_bytes.fetch_add(len as u64, Relaxed);
                 self.kept.write().unwrap().insert(at, parts.concat());
+                self.kept_bytes.fetch_add(len as u64, Ordering::Release);
             } else {
                 let mut off = at;
                 for p in parts {
@@ -525,6 +535,7 @@ impl Spool {
                     off += p.len() as u64;
                 }
                 self.written.write().unwrap().insert(at, len);
+                self.has_written.store(true, Ordering::Release);
             }
             return Ok(Stored::Spooled {
                 spool: self.clone(),
@@ -533,12 +544,7 @@ impl Spool {
                 len,
             });
         }
-        let shard = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            std::thread::current().id().hash(&mut h);
-            (h.finish() % SPOOL_SHARDS as u64) as usize
-        };
+        let shard = THREAD_SPOOL_SHARD.with(|&s| s);
         let mut region = self.shards[shard].lock().unwrap();
         if region.as_ref().is_none_or(|r| r.buf.len() + len > REGION) {
             if let Some(r) = region.take() {
@@ -562,33 +568,28 @@ impl Spool {
         })
     }
 
-    /// Reads `out.len()` bytes from `at`. With `sequential`, a region read
-    /// from the file is kept for the reads that follow, for a reader that
-    /// goes through the data in about the order it was written.
-    fn read(&self, shard: u32, at: u64, out: &mut [u8], sequential: bool) -> crate::Result<()> {
+    fn read_kept(&self, at: u64, out: &mut [u8]) -> bool {
+        if self.kept_bytes.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let n = out.len() as u64;
-        let within = |start: u64, len: usize| at >= start && at + n <= start + len as u64;
-        // a region leaves its shard only after it is kept or written out
-        if let Some(region) = self.shards.get(shard as usize) {
-            let region = region.lock().unwrap();
-            if let Some(r) = region.as_ref()
-                && within(r.start, r.buf.len())
-            {
-                let from = (at - r.start) as usize;
-                out.copy_from_slice(&r.buf[from..from + out.len()]);
-                return Ok(());
-            }
-        }
+        let kept = self.kept.read().unwrap();
+        if let Some((&start, buf)) = kept.range(..=at).next_back()
+            && at >= start
+            && at + n <= start + buf.len() as u64
         {
-            let kept = self.kept.read().unwrap();
-            if let Some((&start, buf)) = kept.range(..=at).next_back()
-                && within(start, buf.len())
-            {
-                let from = (at - start) as usize;
-                out.copy_from_slice(&buf[from..from + out.len()]);
-                return Ok(());
-            }
+            let from = (at - start) as usize;
+            out.copy_from_slice(&buf[from..from + out.len()]);
+            return true;
         }
+        false
+    }
+
+    fn read_written(&self, at: u64, out: &mut [u8], sequential: bool) -> crate::Result<bool> {
+        if !self.has_written.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let n = out.len() as u64;
         let region = self
             .written
             .read()
@@ -596,38 +597,78 @@ impl Spool {
             .range(..=at)
             .next_back()
             .map(|(&s, &l)| (s, l));
+        let Some((start, len)) = region else {
+            return Ok(false);
+        };
+        if at < start || at + n > start + len as u64 {
+            return Ok(false);
+        }
         let file = self.file()?;
         let err =
             |e: std::io::Error| Error::new(EXIT_READ, format!("{}: {}", self.dir.display(), e));
-        match region {
-            Some((start, len)) if sequential && len <= REGION && within(start, len) => {
-                let cached = self
-                    .cache
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(s, _)| *s == start)
-                    .map(|(_, b)| b.clone());
-                let buf = match cached {
-                    Some(b) => b,
-                    None => {
-                        let mut b = vec![0u8; len];
-                        file.read_exact_at(&mut b, start).map_err(err)?;
-                        let b = Arc::new(b);
-                        let mut cache = self.cache.lock().unwrap();
+        if sequential && out.len() < len && len <= REGION {
+            let cached = self
+                .cache
+                .read()
+                .unwrap()
+                .iter()
+                .find(|(s, _)| *s == start)
+                .map(|(_, b)| b.clone());
+            let buf = match cached {
+                Some(b) => b,
+                None => {
+                    let mut b = vec![0u8; len];
+                    file.read_exact_at(&mut b, start).map_err(err)?;
+                    let b = Arc::new(b);
+                    let mut cache = self.cache.write().unwrap();
+                    if let Some((_, existing)) = cache.iter().find(|(s, _)| *s == start) {
+                        existing.clone()
+                    } else {
                         if cache.len() >= CACHED {
                             cache.remove(0);
                         }
                         cache.push((start, b.clone()));
                         b
                     }
-                };
-                let from = (at - start) as usize;
-                out.copy_from_slice(&buf[from..from + out.len()]);
-                Ok(())
-            }
-            _ => file.read_exact_at(out, at).map_err(err),
+                }
+            };
+            let from = (at - start) as usize;
+            out.copy_from_slice(&buf[from..from + out.len()]);
+        } else {
+            file.read_exact_at(out, at).map_err(err)?;
         }
+        Ok(true)
+    }
+
+    /// Reads `out.len()` bytes from `at`. With `sequential`, a region read
+    /// from the file is kept for the reads that follow, for a reader that
+    /// goes through the data in about the order it was written.
+    fn read(&self, shard: u32, at: u64, out: &mut [u8], sequential: bool) -> crate::Result<()> {
+        // Retired regions stay in `kept` or `written` forever, so check them
+        // under shared read locks before contending on the active writer shard.
+        if self.read_kept(at, out) || self.read_written(at, out, sequential)? {
+            return Ok(());
+        }
+        let n = out.len() as u64;
+        if let Some(region) = self.shards.get(shard as usize) {
+            let region = region.lock().unwrap();
+            if let Some(r) = region.as_ref()
+                && at >= r.start
+                && at + n <= r.start + r.buf.len() as u64
+            {
+                let from = (at - r.start) as usize;
+                out.copy_from_slice(&r.buf[from..from + out.len()]);
+                return Ok(());
+            }
+        }
+        // If a concurrent `retire` just moved the region out of `shards[shard]`,
+        // releasing `region` guarantees it is now published in `kept` or `written`.
+        if self.read_kept(at, out) || self.read_written(at, out, sequential)? {
+            return Ok(());
+        }
+        let err =
+            |e: std::io::Error| Error::new(EXIT_READ, format!("{}: {}", self.dir.display(), e));
+        self.file()?.read_exact_at(out, at).map_err(err)
     }
 
     /// A reader that holds the last region it touched, for scanning many

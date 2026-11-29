@@ -91,12 +91,21 @@ const MEMO_SLOTS: usize = 64;
 const MEMO_MAX_INPUT: usize = 8192;
 /// Hard byte cap per shard (64 shards * 64 KiB = 4 MiB total).
 const MEMO_MAX_SHARD_BYTES: usize = 64 << 10;
+/// Tiny per-thread L1 cache for hot repeated payloads (e.g. solid-fill tiles),
+/// avoiding shared mutex contention across worker threads.
+const LOCAL_MEMO_SLOTS: usize = 8;
+const LOCAL_MEMO_MAX_INPUT: usize = 1024;
 
 struct MemoEntry {
     hash: u128,
     libdeflate: bool,
     raw: Box<[u8]>,
     gz: Box<[u8]>,
+}
+
+thread_local! {
+    static LOCAL_MEMO: RefCell<[Option<MemoEntry>; LOCAL_MEMO_SLOTS]> =
+        const { RefCell::new([const { None }; LOCAL_MEMO_SLOTS]) };
 }
 
 impl MemoEntry {
@@ -152,6 +161,22 @@ impl GzipMemo {
             return gzip(data, libdeflate);
         }
         let hash = xxh3_128(data);
+        let local_idx = (hash as usize) & (LOCAL_MEMO_SLOTS - 1);
+        if data.len() <= LOCAL_MEMO_MAX_INPUT {
+            let hit = LOCAL_MEMO.with(|m| {
+                let slots = m.borrow();
+                slots[local_idx]
+                    .as_ref()
+                    .filter(|e| {
+                        e.hash == hash && e.libdeflate == libdeflate && e.raw.as_ref() == data
+                    })
+                    .map(|e| e.gz.to_vec())
+            });
+            if let Some(gz) = hit {
+                return gz;
+            }
+        }
+
         let seen_idx = ((hash >> 64) as usize) & (SEEN_SLOTS - 1);
         let tag = (((hash as u32) << 1) | (libdeflate as u32)).max(1);
         if self.seen[seen_idx].load(Relaxed) != tag {
@@ -168,7 +193,18 @@ impl GzipMemo {
             && entry.libdeflate == libdeflate
             && entry.raw.as_ref() == data
         {
-            return entry.gz.to_vec();
+            let gz = entry.gz.to_vec();
+            if data.len() <= LOCAL_MEMO_MAX_INPUT {
+                LOCAL_MEMO.with(|m| {
+                    m.borrow_mut()[local_idx] = Some(MemoEntry {
+                        hash,
+                        libdeflate,
+                        raw: data.into(),
+                        gz: gz.as_slice().into(),
+                    });
+                });
+            }
+            return gz;
         }
 
         let gz = gzip(data, libdeflate);
@@ -188,6 +224,16 @@ impl GzipMemo {
                     gz: gz.as_slice().into(),
                 });
             }
+        }
+        if data.len() <= LOCAL_MEMO_MAX_INPUT {
+            LOCAL_MEMO.with(|m| {
+                m.borrow_mut()[local_idx] = Some(MemoEntry {
+                    hash,
+                    libdeflate,
+                    raw: data.into(),
+                    gz: gz.as_slice().into(),
+                });
+            });
         }
         gz
     }

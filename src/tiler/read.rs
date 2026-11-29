@@ -76,15 +76,15 @@ const RUN_VERTICES: u32 = 1 << 15;
 const NO_FEATURE: u32 = u32::MAX;
 
 /// About the bytes that reading a tile holds for each feature and vertex of
-/// its input: the candidate, its gap and geometry, the input itself and the
-/// children's inputs.
-const READ_PER_FEATURE: u64 = 64;
-const READ_PER_VERTEX: u64 = 12;
+/// its input: the candidate, its gap and packed geometry, the input itself and
+/// the children's inputs.
+const READ_PER_FEATURE: u64 = 48;
+const READ_PER_VERTEX: u64 = 4;
 /// About the bytes that making a tile holds for each feature it keeps and
 /// its vertices: the kept feature, its geometry and attributes, and the
 /// encoder's records of it.
-const MAKE_PER_FEATURE: u64 = 320;
-const MAKE_PER_VERTEX: u64 = 32;
+const MAKE_PER_FEATURE: u64 = 200;
+const MAKE_PER_VERTEX: u64 = 16;
 
 /// A run of features in a tile input.
 #[derive(Clone, Copy, Debug)]
@@ -365,10 +365,14 @@ fn working_set(count: u64, vertices: u64, o: &super::TileOptions) -> u64 {
         count.min(o.max_tile_features as u64)
     };
     let kept_vertices = (vertices as u128 * kept as u128 / count.max(1) as u128) as u64;
-    count * READ_PER_FEATURE
-        + vertices * READ_PER_VERTEX
-        + kept * MAKE_PER_FEATURE
-        + kept_vertices * MAKE_PER_VERTEX
+    let make_vertices = if o.p(P_KILOBYTE_LIMIT) {
+        kept_vertices * MAKE_PER_VERTEX
+    } else {
+        // `make_tile` simplifies unsimplified geometry every 10 MB and targets
+        // `max_tile_size`, so a tile never holds all unsimplified vertices at once.
+        (kept_vertices * MAKE_PER_VERTEX).min((o.max_tile_size as u64).max(1 << 20) * 64)
+    };
+    count * READ_PER_FEATURE + vertices * READ_PER_VERTEX + kept * MAKE_PER_FEATURE + make_vertices
 }
 
 /// An input's runs and features, ready to read.
@@ -485,6 +489,7 @@ impl Cursor<'_> {
         self.base = fi;
         let gap = get_varint(data, &mut self.pos);
         let n = get_varint(data, &mut self.pos) as usize;
+        geometry.reserve(n);
         *bbox = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
         let (mut x, mut y) = (0i64, 0i64);
         for _ in 0..n {
@@ -636,47 +641,58 @@ impl GeomPart {
         self.bytes.reserve(features * 3 + vertices * 8);
     }
 
-    fn extend(&mut self, g: &[Draw]) {
+    fn extend(&mut self, g: &[Draw], scratch: &mut Vec<u8>) {
         let Some(first) = g.first() else { return };
-        let out = &mut self.bytes;
-        let simple =
-            first.op == VT_MOVETO && g.iter().all(|d| d.op == VT_MOVETO || d.op == VT_LINETO);
-        let shift = g
-            .iter()
-            .fold(0u64, |a, d| a | d.x as u64 | d.y as u64)
-            .trailing_zeros()
-            .min(32);
+        let mut simple = first.op == VT_MOVETO;
+        let mut bits_or = 0u64;
+        for d in g {
+            simple &= d.op == VT_MOVETO || d.op == VT_LINETO;
+            bits_or |= d.x as u64 | d.y as u64;
+        }
+        let shift = bits_or.trailing_zeros().min(32);
         let zz = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
-        let wide = g.windows(2).fold(0u64, |a, p| {
-            a | zz((p[1].x - p[0].x) >> shift) | zz((p[1].y - p[0].y) >> shift)
-        });
+        let mut wide = 0u64;
+        let mut px = first.x;
+        let mut py = first.y;
+        for d in &g[1..] {
+            wide |= zz((d.x - px) >> shift) | zz((d.y - py) >> shift);
+            px = d.x;
+            py = d.y;
+        }
         let w = 64 - wide.leading_zeros();
         if !simple || w > MAX_WIDTH {
-            out.push(PLAIN);
-            Geometry::encode(out, g);
+            self.bytes.push(PLAIN);
+            Geometry::encode(&mut self.bytes, g);
             return;
         }
-        out.push(shift as u8);
-        out.push(w as u8);
-        put_varint(out, zz(first.x >> shift));
-        put_varint(out, zz(first.y >> shift));
         let bits = 1 + 2 * w;
+        scratch.clear();
+        scratch.reserve(2 + 20 + ((g.len() - 1) * bits as usize).div_ceil(8) + 8);
+        scratch.push(shift as u8);
+        scratch.push(w as u8);
+        put_varint(scratch, zz(first.x >> shift));
+        put_varint(scratch, zz(first.y >> shift));
         let (mut acc, mut n) = (0u64, 0u32);
-        for p in g.windows(2) {
-            let e = (p[1].op == VT_LINETO) as u64
-                | zz((p[1].x - p[0].x) >> shift) << 1
-                | zz((p[1].y - p[0].y) >> shift) << (1 + w);
+        let mut px = first.x;
+        let mut py = first.y;
+        for d in &g[1..] {
+            let e = (d.op == VT_LINETO) as u64
+                | zz((d.x - px) >> shift) << 1
+                | zz((d.y - py) >> shift) << (1 + w);
+            px = d.x;
+            py = d.y;
             acc |= e << n;
             n += bits;
             while n >= 8 {
-                out.push(acc as u8);
+                scratch.push(acc as u8);
                 acc >>= 8;
                 n -= 8;
             }
         }
         if n > 0 {
-            out.push(acc as u8);
+            scratch.push(acc as u8);
         }
+        self.bytes.extend_from_slice(scratch);
     }
 
     /// Fills `out` with the vertices of the candidate at the start of `data`.
@@ -733,7 +749,8 @@ impl Geoms {
     /// Appends one candidate's geometry, as the prefilter's are.
     pub fn push(&mut self, g: Vec<Draw>) {
         let mut part = GeomPart::new();
-        part.extend(&g);
+        let mut scratch = Vec::new();
+        part.extend(&g, &mut scratch);
         self.append(part);
     }
 
@@ -805,7 +822,7 @@ pub fn read_tile(
     rp: &ReadParams,
     complexity: Option<i64>,
 ) -> crate::Result<ReadTile> {
-    let bytes = input.data.load()?;
+    let bytes = input.data.load_sequential()?;
     let layout = input.layout(&bytes);
     let complexity = match input.complexity.or(complexity) {
         Some(c) => c,
@@ -1185,6 +1202,7 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
 
     let mut geometry = DrawVec::new();
     let mut edge_nodes = DrawVec::new();
+    let mut pack_scratch = Vec::new();
 
     let mut n = 0u32;
     loop {
@@ -1243,11 +1261,13 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
         previndex = f.index();
 
         edge_nodes.clear();
+        let mut clipped_poly = false;
         if clip_to_tile(
             ctx,
             &mut geometry,
             &mut bbox,
             &mut edge_nodes,
+            &mut clipped_poly,
             f.t,
             z,
             buffer as i64,
@@ -1261,6 +1281,10 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
 
         if rp.children && (f.tippecanoe_maxzoom == -1 || f.tippecanoe_maxzoom as i32 >= rp.nextzoom)
         {
+            let aligned = !clipped_poly
+                && (o.geometry_scale <= 0
+                    || ((input.root || input.shift == o.geometry_scale as u32)
+                        && (z == 0 || 32 - z >= o.geometry_scale)));
             rewrite(
                 ctx,
                 fi,
@@ -1271,6 +1295,8 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
                 tx,
                 ty,
                 rp,
+                aligned,
+                &mut pack_scratch,
                 &mut out.children,
             );
         }
@@ -1302,7 +1328,7 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
         }
 
         let geom_start = out.geom.len() as u64;
-        out.geom.extend(&geometry);
+        out.geom.extend(&geometry, &mut pack_scratch);
         let edge_start = out.edges.len() as u32;
         out.edges.extend_from_slice(&edge_nodes);
 
@@ -1406,11 +1432,13 @@ fn filter_feature(
 
 /// tippecanoe's `clip_to_tile`. Returns true if the feature is entirely
 /// outside the tile by its bounding box alone.
+#[allow(clippy::too_many_arguments)]
 fn clip_to_tile(
     ctx: &Ctx<'_>,
     geometry: &mut DrawVec,
     bbox: &mut [i64; 4],
     edge_nodes: &mut DrawVec,
+    modified: &mut bool,
     t: i8,
     z: i32,
     buffer: i64,
@@ -1422,6 +1450,7 @@ fn clip_to_tile(
         && (bbox[0] <= (1i64 << 32) * buffer / 256
             || bbox[2] >= (1i64 << 32) - ((1i64 << 32) * buffer / 256))
     {
+        *modified = true;
         // If the geometry extends off the edge of the world, concatenate on another copy
         // shifted by 360 degrees, and then make sure both copies get clipped down to size.
 
@@ -1452,6 +1481,7 @@ fn clip_to_tile(
     }
 
     if quick != 1 || o.p(P_DUPLICATION) {
+        *modified = true;
         let t = t as i32;
         let mut clipped = DrawVec::new();
         if t == VT_LINE {
@@ -1502,6 +1532,8 @@ fn rewrite(
     tx: u32,
     ty: u32,
     rp: &ReadParams,
+    aligned: bool,
+    scratch: &mut Vec<u8>,
     children: &mut Vec<ChildPart>,
 ) {
     let o = ctx.o;
@@ -1543,6 +1575,7 @@ fn rewrite(
     }
 
     let scale = (1i32 << gs) as i64;
+    let inv_scale = 1.0 / (1i64 << gs) as f64;
     let shift = child_shift(ctx, nextzoom);
 
     let mut xo = bbox2[0] as i32;
@@ -1589,23 +1622,46 @@ fn rewrite(
             run.vertices = run.vertices.saturating_add(geometry.len() as u32);
             part.count += 1;
             part.vertices += geometry.len() as u64;
-            put_zigzag(&mut part.data, fi as i64 - part.base as i64);
+            scratch.clear();
+            scratch.reserve(24 + geometry.len() * 8);
+            put_zigzag(scratch, fi as i64 - part.base as i64);
             part.base = fi;
             part.last = fi;
-            put_varint(&mut part.data, gap);
-            put_varint(&mut part.data, geometry.len() as u64);
+            put_varint(scratch, gap);
+            put_varint(scratch, geometry.len() as u64);
             let (mut px, mut py) = (0i64, 0i64);
-            for g in geometry {
-                part.data.push(g.op as u8);
-                if g.op == VT_MOVETO || g.op == VT_LINETO {
-                    let x = (shift_right(g.x + sx as i64, gs) * scale - cox) >> shift;
-                    let y = (shift_right(g.y + sy as i64, gs) * scale - coy) >> shift;
-                    put_zigzag(&mut part.data, x - px);
-                    put_zigzag(&mut part.data, y - py);
-                    px = x;
-                    py = y;
+            if aligned {
+                let dx_off = sx as i64 - cox;
+                let dy_off = sy as i64 - coy;
+                for g in geometry {
+                    scratch.push(g.op as u8);
+                    if g.op == VT_MOVETO || g.op == VT_LINETO {
+                        let x = (g.x + dx_off) >> shift;
+                        let y = (g.y + dy_off) >> shift;
+                        put_zigzag(scratch, x - px);
+                        put_zigzag(scratch, y - py);
+                        px = x;
+                        py = y;
+                    }
+                }
+            } else {
+                for g in geometry {
+                    scratch.push(g.op as u8);
+                    if g.op == VT_MOVETO || g.op == VT_LINETO {
+                        let x = ((((g.x + sx as i64) as f64) * inv_scale).round() as i64 * scale
+                            - cox)
+                            >> shift;
+                        let y = ((((g.y + sy as i64) as f64) * inv_scale).round() as i64 * scale
+                            - coy)
+                            >> shift;
+                        put_zigzag(scratch, x - px);
+                        put_zigzag(scratch, y - py);
+                        px = x;
+                        py = y;
+                    }
                 }
             }
+            part.data.extend_from_slice(scratch);
 
             yo += 1;
         }

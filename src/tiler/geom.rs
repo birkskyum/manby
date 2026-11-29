@@ -10,15 +10,16 @@ pub fn line_is_too_small(geometry: &[Draw], z: i32, detail: i32) -> bool {
     }
 
     let scale = 1i64.wrapping_shl((32 - detail - z) as u32) as f64;
+    let inv_scale = 1.0 / scale;
     let mut x: i64 = 0;
     let mut y: i64 = 0;
     for g in geometry {
         if g.op == VT_MOVETO {
-            x = (g.x as f64 / scale).round() as i64;
-            y = (g.y as f64 / scale).round() as i64;
+            x = (g.x as f64 * inv_scale).round() as i64;
+            y = (g.y as f64 * inv_scale).round() as i64;
         } else {
-            let xx = (g.x as f64 / scale).round() as i64;
-            let yy = (g.y as f64 / scale).round() as i64;
+            let xx = (g.x as f64 * inv_scale).round() as i64;
+            let yy = (g.y as f64 * inv_scale).round() as i64;
 
             if xx != x || yy != y {
                 return false;
@@ -39,17 +40,19 @@ fn get_area_scaled(geom: &[Draw], i: usize, j: usize) -> f64 {
         let mut again = false;
 
         let mut area: f64 = 0.0;
-        for k in i..j {
-            let next = geom[i + ((k - i + 1) % (j - i))];
-            area += ((geom[k].x - bx) / scale) as f64 * ((next.y - by) / scale) as f64;
-            if area.abs() >= max_exact_double {
-                again = true;
-                break;
-            }
-            area -= ((geom[k].y - by) / scale) as f64 * ((next.x - bx) / scale) as f64;
-            if area.abs() >= max_exact_double {
-                again = true;
-                break;
+        if i + 2 < j {
+            for k in i + 1..j - 1 {
+                let next = geom[k + 1];
+                area += ((geom[k].x - bx) / scale) as f64 * ((next.y - by) / scale) as f64;
+                if area.abs() >= max_exact_double {
+                    again = true;
+                    break;
+                }
+                area -= ((geom[k].y - by) / scale) as f64 * ((next.x - bx) / scale) as f64;
+                if area.abs() >= max_exact_double {
+                    again = true;
+                    break;
+                }
             }
         }
 
@@ -71,15 +74,22 @@ pub fn get_area(geom: &[Draw], i: usize, j: usize) -> f64 {
 
     let mut area: f64 = 0.0;
     let mut overflow = false;
-    for k in i..j {
-        let next = geom[i + ((k - i + 1) % (j - i))];
-        area += (geom[k].x - bx) as f64 * (next.y - by) as f64;
-        if area.abs() >= max_exact_double {
-            overflow = true;
-        }
-        area -= (geom[k].y - by) as f64 * (next.x - bx) as f64;
-        if area.abs() >= max_exact_double {
-            overflow = true;
+    if i + 2 < j {
+        let mut prev_x = (geom[i + 1].x - bx) as f64;
+        let mut prev_y = (geom[i + 1].y - by) as f64;
+        for g in &geom[i + 2..j] {
+            let nx = (g.x - bx) as f64;
+            let ny = (g.y - by) as f64;
+            area += prev_x * ny;
+            if area.abs() >= max_exact_double {
+                overflow = true;
+            }
+            area -= prev_y * nx;
+            if area.abs() >= max_exact_double {
+                overflow = true;
+            }
+            prev_x = nx;
+            prev_y = ny;
         }
     }
     area /= 2.0;
@@ -187,6 +197,9 @@ pub fn reduce_tiny_poly(
                         included_last_outer = false;
                     }
                 } else {
+                    if out.is_empty() {
+                        out.reserve(geom.len() - i);
+                    }
                     out.extend_from_slice(&geom[i..j.min(geom.len())]);
 
                     *still_needs_simplification = true;

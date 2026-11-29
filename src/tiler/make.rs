@@ -8,8 +8,8 @@ use std::sync::Arc;
 use crate::clean::coalesce_polygon;
 use tippecanoe::clip::{close_poly, get_mp_area as get_mp_area_vec, remove_noop, to_tile_scale};
 use tippecanoe::geometry::{
-    DrawVec, VT_LINE, VT_POINT, VT_POLYGON, check_polygon, checkerboard_anchors, reorder_lines,
-    simplify_lines, stairstep,
+    DrawVec, VT_LINE, VT_LINETO, VT_MOVETO, VT_POINT, VT_POLYGON, check_polygon,
+    checkerboard_anchors, reorder_lines, simplify_lines, stairstep,
 };
 use tippecanoe::globals::{ORDER_BY_SIZE, OrderField};
 use tippecanoe::mbtiles::{LayermapEntry, add_to_tilestats};
@@ -675,11 +675,23 @@ fn simplify_feature(
         let already_marked = o.a(A_DETECT_SHARED_BORDERS) && t == VT_POLYGON;
 
         if !already_marked {
-            if p.coalesced && t == VT_POLYGON {
+            // Under `--fast`, simplify coalesced polygon rings before the
+            // tile-scale Wagyu union in `simplify_and_scale` instead of running
+            // Wagyu twice (once on unsimplified world rings and again after).
+            if p.coalesced && t == VT_POLYGON && !o.fast {
                 coalesce_polygon(&mut geom, false);
             }
 
             let mark = !(o.p(P_CLIPPING) || o.p(P_DUPLICATION));
+            // `impose_tile_boundaries` only inserts points on segments crossing
+            // `[0, area] x [0, area]`; skip its full-copy allocation when every
+            // vertex is already inside the tile proper.
+            let tile_area: i64 = 1i64.wrapping_shl((32 - z) as u32);
+            let needs_mark = mark
+                && geom.iter().any(|g| {
+                    (g.op == VT_MOVETO || g.op == VT_LINETO)
+                        && (g.x < 0 || g.x > tile_area || g.y < 0 || g.y > tile_area)
+                });
             let retain = if t == VT_POLYGON { 4 } else { 0 };
             let mut ngeom = simplify_lines(
                 &mut geom,
@@ -687,7 +699,7 @@ fn simplify_feature(
                 tx as i32,
                 ty as i32,
                 line_detail,
-                mark,
+                needs_mark,
                 p.simplification,
                 retain,
                 shared_nodes,
@@ -697,13 +709,18 @@ fn simplify_feature(
             );
 
             if p.coalesced && o.p(P_SIMPLIFY_SHARED_NODES) {
+                let needs_mark2 = mark
+                    && ngeom.iter().any(|g| {
+                        (g.op == VT_MOVETO || g.op == VT_LINETO)
+                            && (g.x < 0 || g.x > tile_area || g.y < 0 || g.y > tile_area)
+                    });
                 ngeom = simplify_lines(
                     &mut ngeom,
                     z,
                     tx as i32,
                     ty as i32,
                     line_detail,
-                    mark,
+                    needs_mark2,
                     0.1,
                     retain,
                     shared_nodes,
@@ -749,16 +766,28 @@ fn simplify_and_scale(
     to_tile_scale(&mut geom, z, out_detail);
 
     if t == VT_POLYGON {
-        let before = geom.clone();
+        let centroid = if area > 0.0 {
+            let (mut sx, mut sy, mut n) = (0i64, 0i64, 0i64);
+            for g in &geom {
+                if g.op == VT_MOVETO || g.op == VT_LINETO {
+                    sx += g.x;
+                    sy += g.y;
+                    n += 1;
+                }
+            }
+            Some((sx, sy, n))
+        } else {
+            None
+        };
 
-        coalesce_polygon(&mut geom, true);
+        coalesce_polygon(&mut geom, !ctx.o.fast);
         if ctx.o.a(A_DEBUG_POLYGON) {
             check_polygon(&mut geom);
         }
 
         if geom.len() < 3 {
-            if area > 0.0 {
-                geom = revive_polygon(&before, area, z, out_detail);
+            if let Some((sx, sy, n)) = centroid {
+                geom = revive_polygon_at(sx, sy, n, area, z, out_detail);
             } else {
                 geom.clear();
             }
@@ -1093,10 +1122,51 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             ..Default::default()
         };
 
+        let can_pre_probe = o.fast
+            && postfilter.is_none()
+            && o.mlt.is_none()
+            && !o.a(A_DETECT_SHARED_BORDERS)
+            && !o.a(A_COALESCE)
+            && !(trying_to_stop_early && line_detail == first_detail)
+            && o.limit_tile_feature_count == 0
+            && !(z == maxzoom && o.limit_tile_feature_count_at_maxzoom != 0)
+            && can_drop_as_needed(o, z, cluster_maxzoom);
+        let can_mid_probe = can_pre_probe
+            && !o.p(P_KILOBYTE_LIMIT)
+            && retain_points_multiplier == 1
+            && !o.p(P_SIMPLIFY_SHARED_NODES)
+            && !o.accumulates()
+            && !(z <= cluster_maxzoom && cluster_distance != 0)
+            && !(z <= cluster_maxzoom && o.a(A_CLUSTER_DENSEST_AS_NEEDED));
+        let mut any_coalesced = false;
+        let mut overflow_counting = false;
+        let mut overflow_probe: Option<(usize, usize, f64, f64)> = None;
+        let mut next_mid_probe_kept: u64 = 4096;
+
         let mut scratch = DrawVec::new();
         for (seq, c) in rt.cands.iter().enumerate() {
+            struct LazyGeom<'a> {
+                rt: &'a ReadTile,
+                c: &'a super::read::Cand,
+                scratch: &'a mut DrawVec,
+                decoded: bool,
+            }
+            impl<'a> LazyGeom<'a> {
+                fn get(&mut self) -> &[tippecanoe::geometry::Draw] {
+                    if !self.decoded {
+                        self.rt.cand_geom(self.c, self.scratch);
+                        self.decoded = true;
+                    }
+                    self.scratch.as_slice()
+                }
+            }
             let f = &store.features[c.fi as usize];
-            let cg: &[tippecanoe::geometry::Draw] = rt.cand_geom(c, &mut scratch);
+            let mut cg = LazyGeom {
+                rt,
+                c,
+                scratch: &mut scratch,
+                decoded: false,
+            };
             let mut t = f.t;
             let mut extent = store.extent(c.fi as usize);
             let mut dropped = c.dropped;
@@ -1121,14 +1191,15 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             }
 
             if t as i32 == VT_POLYGON && o.a(A_GENERATE_POLYGON_LABEL_POINTS) {
-                if line_is_too_small(cg, z, line_detail) {
+                let cg_s = cg.get();
+                if line_is_too_small(cg_s, z, line_detail) {
                     continue;
                 }
-                if get_mp_area(cg) <= 0.0 {
+                if get_mp_area(cg_s) <= 0.0 {
                     continue;
                 }
 
-                let mut g: DrawVec = cg.to_vec();
+                let mut g: DrawVec = cg_s.to_vec();
                 let ngeom = simplify_lines(
                     &mut g,
                     z,
@@ -1188,7 +1259,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 () => {
                     match &geom {
                         Some(g) => g.as_slice(),
-                        None => cg,
+                        None => cg.get(),
                     }
                 };
             }
@@ -1254,8 +1325,12 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     let target = &mut layer.features[$w];
                     if t as i32 == VT_POINT || !line_is_too_small(g, z, line_detail) {
                         target.geometry.extend_from_slice(g);
+                        if o.fast {
+                            target.reduced = false;
+                        }
                     }
                     target.coalesced = true;
+                    any_coalesced = true;
                     if $add_area {
                         coalesced_area += extent as f64;
                     }
@@ -1487,7 +1562,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
 
             let sfindex = f.index();
 
-            if !sf_geom!().is_empty() {
+            if !geom.as_ref().map_or(c.geom_len == 0, |g| g.is_empty()) {
                 if o.fast
                     && dropped == FEATURE_KEPT
                     && !(z <= cluster_maxzoom && cluster_distance != 0)
@@ -1564,6 +1639,30 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 {
                     skipped += 1;
                     too_many_features = true;
+                } else if overflow_counting {
+                    kept += 1;
+                    lead_features_count += 1;
+                    // Keep one empty stub per geometry type so
+                    // `find_feature_to_accumulate_onto` keeps matching drops.
+                    if !layer.features.iter().any(|existing| existing.t == t) {
+                        layer.features.push(TF {
+                            cand: seq as u32,
+                            fi: c.fi,
+                            t,
+                            geometry: DrawVec::new(),
+                            extra: None,
+                            cluster_at: NO_CLUSTER_ATTRS,
+                            extent: 0,
+                            index: f.index(),
+                            reduced: true,
+                            coalesced: false,
+                            clustered: 0,
+                            line_detail: line_detail as i8,
+                            extra_detail: line_detail as i8,
+                            spacing: 0.0,
+                            simplification: 0.0,
+                        });
+                    }
                 } else {
                     kept += 1;
 
@@ -1578,7 +1677,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                         t,
                         geometry: match geom.take() {
                             Some(g) => g,
-                            None => cg.to_vec(),
+                            None => cg.get().to_vec(),
                         },
                         extra: Extra::from_full(full),
                         cluster_at: NO_CLUSTER_ATTRS,
@@ -1624,24 +1723,69 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     unsimplified_geometry_size += tf.geometry.len() * 16;
                     layer.features.push(tf);
 
-                    if unsimplified_geometry_size > 10 * 1024 * 1024
-                        && !o.a(A_DETECT_SHARED_BORDERS)
-                    {
-                        // each feature on its own, so they can be done in parallel
-                        if simplified_geometry_through < layer.features.len() {
-                            let shared_nodes = &shared_nodes;
-                            par_each_mut(
-                                &ctx.helpers,
-                                &mut layer.features[simplified_geometry_through..],
-                                |_, f2| {
-                                    simplify_feature(ctx, f2, z, tx, ty, maxzoom, shared_nodes);
-
-                                    if f2.t as i32 == VT_POLYGON {
-                                        coalesce_polygon(&mut f2.geometry, false);
+                    let mid_limit = if can_mid_probe && !any_coalesced {
+                        28 * 1024 * 1024
+                    } else {
+                        10 * 1024 * 1024
+                    };
+                    if unsimplified_geometry_size > mid_limit && !o.a(A_DETECT_SHARED_BORDERS) {
+                        let mut entered_overflow = false;
+                        if can_mid_probe && !any_coalesced && kept >= next_mid_probe_kept {
+                            if let Some((n1, s1, marginal, nonempty_ratio)) = pre_probe_layers(
+                                ctx,
+                                &ax,
+                                &layers,
+                                z,
+                                tx,
+                                ty,
+                                maxzoom,
+                                tile_detail,
+                                &shared_nodes,
+                            ) {
+                                let est_nonempty = kept as f64 * nonempty_ratio;
+                                let est_so_far =
+                                    s1 as f64 + marginal * (est_nonempty - n1 as f64).max(0.0);
+                                if est_so_far > adjusted_max_tile_size as f64 * 1.45 {
+                                    overflow_counting = true;
+                                    overflow_probe = Some((n1, s1, marginal, nonempty_ratio));
+                                    for l in layers.iter_mut().flatten() {
+                                        let mut stubs: Vec<TF> = Vec::with_capacity(3);
+                                        for mut tf in l.features.drain(..) {
+                                            if !stubs.iter().any(|s| s.t == tf.t) {
+                                                tf.geometry = DrawVec::new();
+                                                tf.extra = None;
+                                                tf.extent = 0;
+                                                stubs.push(tf);
+                                            }
+                                        }
+                                        l.features = stubs;
                                     }
-                                },
-                            );
-                            simplified_geometry_through = layer.features.len();
+                                    entered_overflow = true;
+                                }
+                            }
+                            next_mid_probe_kept = (kept * 2).max(next_mid_probe_kept + 4096);
+                        }
+
+                        if !entered_overflow {
+                            let layer = layers[f.layer as usize].as_mut().unwrap();
+                            // each feature on its own, so they can be done in parallel
+                            if simplified_geometry_through < layer.features.len() {
+                                let shared_nodes = &shared_nodes;
+                                par_each_mut(
+                                    &ctx.helpers,
+                                    &mut layer.features[simplified_geometry_through..],
+                                    |_, f2| {
+                                        simplify_feature(ctx, f2, z, tx, ty, maxzoom, shared_nodes);
+
+                                        if o.fast {
+                                            f2.reduced = true;
+                                        } else if f2.t as i32 == VT_POLYGON {
+                                            coalesce_polygon(&mut f2.geometry, false);
+                                        }
+                                    },
+                                );
+                                simplified_geometry_through = layer.features.len();
+                            }
                         }
 
                         unsimplified_geometry_size = 0;
@@ -1689,6 +1833,263 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             .filter_map(|(i, l)| l.map(|l| (i as u32, l)))
             .collect();
         layer_list.sort_by_key(|(i, _)| ctx.layer_rank[*i as usize]);
+
+        // Count of features that reached collection before simplification and
+        // coalescing, extrapolated across skipped features. When
+        // `too_many_features` or `too_many_bytes` cut collection short, using
+        // only the post-cleanup count can drop below the limit and stall
+        // threshold retries (felt/tippecanoe#378).
+        let mut collected_feature_count =
+            lead_features_count + other_multiplier_cluster_features_count;
+        if kept > 0 {
+            collected_feature_count = collected_feature_count.wrapping_mul(skipped + kept) / kept;
+        }
+
+        // Under `--fast`, detect clearly oversized tiles from a small sample
+        // before paying to simplify and Wagyu-clean every feature.
+        let mut already_probed = false;
+        if let Some((n1, s1, marginal, nonempty_ratio)) = overflow_probe {
+            let adj_fc = collected_feature_count;
+            let est_nonempty = (kept as f64 * nonempty_ratio).max(1.0);
+            let adj_nonempty = est_nonempty * (skipped + kept) as f64 / kept.max(1) as f64;
+            let est_gz = s1 as f64 + marginal * (adj_nonempty - n1 as f64).max(0.0);
+            let over_count =
+                too_many_features || (adj_fc > adjusted_max_tile_features && !o.p(P_FEATURE_LIMIT));
+            let (limit, actual, by_count, ff) = if over_count
+                && !(est_gz > adjusted_max_tile_size as f64 * 1.45
+                    && est_gz / adjusted_max_tile_size as f64
+                        > adj_fc as f64 / adjusted_max_tile_features as f64)
+            {
+                if adj_fc > res.feature_count_out {
+                    res.feature_count_out = adj_fc;
+                }
+                (adjusted_max_tile_features as f64, adj_fc as f64, true, 0.95)
+            } else {
+                if est_gz as u64 > res.tile_size_out {
+                    res.tile_size_out = est_gz as u64;
+                }
+                (adjusted_max_tile_size as f64, est_gz, false, 0.75)
+            };
+            match retry_threshold(
+                ctx,
+                &mut res,
+                limit,
+                actual,
+                kept > layer_list.len() as u64,
+                ff,
+                &mut Retry {
+                    gamma: &mut gamma,
+                    mingap: &mut mingap,
+                    minextent: &mut minextent,
+                    mindrop_sequence: &mut mindrop_sequence,
+                    minattribute: &mut minattribute,
+                    mingap_fraction: &mut mingap_fraction,
+                    minextent_fraction: &mut minextent_fraction,
+                    mindrop_sequence_fraction: &mut mindrop_sequence_fraction,
+                    minattribute_fraction: &mut minattribute_fraction,
+                    gaps: &mut gaps,
+                    extents: &mut extents,
+                    drop_sequences: &mut drop_sequences,
+                    attribute_values: &mut attribute_values,
+                    kept_gaps: &mut kept_gaps,
+                    kept_extents: &mut kept_extents,
+                    kept_drop_sequences: &mut kept_drop_sequences,
+                    kept_attribute_values: &mut kept_attribute_values,
+                },
+                by_count,
+            ) {
+                RetryOutcome::Again => {
+                    line_detail += 1;
+                    line_detail = next_detail(line_detail);
+                    continue;
+                }
+                RetryOutcome::Fail => {
+                    res.len = -1;
+                    return res;
+                }
+                RetryOutcome::Abort(message) => {
+                    res.len = -1;
+                    res.error = Some(message);
+                    return res;
+                }
+                RetryOutcome::ReduceDetail => {
+                    detail_reduced += 1;
+                    line_detail = next_detail(line_detail);
+                    continue;
+                }
+            }
+        } else if can_pre_probe {
+            let raw_features: u64 = layer_list
+                .iter()
+                .map(|(_, lf)| lf.features.len() as u64)
+                .sum();
+            let raw_vertices: usize = layer_list
+                .iter()
+                .flat_map(|(_, lf)| lf.features.iter())
+                .filter(|f| f.t as i32 != VT_POINT)
+                .map(|f| f.geometry.len())
+                .sum();
+            let mut adj_fc = raw_features;
+            if kept > 0 {
+                adj_fc = adj_fc.wrapping_mul(skipped + kept) / kept;
+            }
+            if too_many_features && collected_feature_count > adj_fc {
+                adj_fc = collected_feature_count;
+            }
+            let over_count =
+                too_many_features || (adj_fc > adjusted_max_tile_features && !o.p(P_FEATURE_LIMIT));
+            // Only pay the pre-simplify probe on genuinely large tiles so
+            // fitting tiles (~5k-16k features) never double-simplify a sample.
+            if over_count
+                || (!o.p(P_KILOBYTE_LIMIT) && (raw_features >= 20_000 || raw_vertices >= 400_000))
+            {
+                already_probed = true;
+                let est_gz = if !o.p(P_KILOBYTE_LIMIT) {
+                    pre_probe_layer_list(
+                        ctx,
+                        &ax,
+                        &layer_list,
+                        z,
+                        tx,
+                        ty,
+                        maxzoom,
+                        tile_detail,
+                        &shared_nodes,
+                    )
+                    .map(|(n1, s1, marginal, nonempty_ratio)| {
+                        let est_nonempty = (raw_features as f64 * nonempty_ratio).max(1.0);
+                        let adj_nonempty = if kept > 0 {
+                            est_nonempty * (skipped + kept) as f64 / kept as f64
+                        } else {
+                            est_nonempty
+                        };
+                        s1 as f64 + marginal * (adj_nonempty - n1 as f64).max(0.0)
+                    })
+                } else {
+                    None
+                };
+                if over_count {
+                    if adj_fc > res.feature_count_out {
+                        res.feature_count_out = adj_fc;
+                    }
+                    if !quiet {
+                        eprintln!(
+                            "tile {}/{}/{} has {} (estimated {}) features, >{}    ",
+                            z, tx, ty, raw_features, adj_fc, adjusted_max_tile_features
+                        );
+                    }
+                    let mut limit = adjusted_max_tile_features as f64;
+                    let mut actual = adj_fc as f64;
+                    if let Some(est_gz) = est_gz
+                        && est_gz > adjusted_max_tile_size as f64 * 1.45
+                        && est_gz / adjusted_max_tile_size as f64 > actual / limit
+                    {
+                        limit = adjusted_max_tile_size as f64;
+                        actual = est_gz;
+                    }
+                    match retry_threshold(
+                        ctx,
+                        &mut res,
+                        limit,
+                        actual,
+                        raw_features > layer_list.len() as u64,
+                        0.95,
+                        &mut Retry {
+                            gamma: &mut gamma,
+                            mingap: &mut mingap,
+                            minextent: &mut minextent,
+                            mindrop_sequence: &mut mindrop_sequence,
+                            minattribute: &mut minattribute,
+                            mingap_fraction: &mut mingap_fraction,
+                            minextent_fraction: &mut minextent_fraction,
+                            mindrop_sequence_fraction: &mut mindrop_sequence_fraction,
+                            minattribute_fraction: &mut minattribute_fraction,
+                            gaps: &mut gaps,
+                            extents: &mut extents,
+                            drop_sequences: &mut drop_sequences,
+                            attribute_values: &mut attribute_values,
+                            kept_gaps: &mut kept_gaps,
+                            kept_extents: &mut kept_extents,
+                            kept_drop_sequences: &mut kept_drop_sequences,
+                            kept_attribute_values: &mut kept_attribute_values,
+                        },
+                        true,
+                    ) {
+                        RetryOutcome::Again => {
+                            line_detail += 1;
+                            line_detail = next_detail(line_detail);
+                            continue;
+                        }
+                        RetryOutcome::Fail => {
+                            res.len = -1;
+                            return res;
+                        }
+                        RetryOutcome::Abort(message) => {
+                            res.len = -1;
+                            res.error = Some(message);
+                            return res;
+                        }
+                        RetryOutcome::ReduceDetail => unreachable!(),
+                    }
+                } else if let Some(est_gz) = est_gz
+                    && est_gz > adjusted_max_tile_size as f64 * 1.45
+                {
+                    if est_gz as u64 > res.tile_size_out {
+                        res.tile_size_out = est_gz as u64;
+                    }
+                    if !quiet {
+                        eprintln!(
+                            "tile {}/{}/{} estimated size is {} with detail {}, >{}    ",
+                            z, tx, ty, est_gz as u64, line_detail, adjusted_max_tile_size
+                        );
+                    }
+                    match retry_threshold(
+                        ctx,
+                        &mut res,
+                        adjusted_max_tile_size as f64,
+                        est_gz,
+                        raw_features > layer_list.len() as u64,
+                        0.75,
+                        &mut Retry {
+                            gamma: &mut gamma,
+                            mingap: &mut mingap,
+                            minextent: &mut minextent,
+                            mindrop_sequence: &mut mindrop_sequence,
+                            minattribute: &mut minattribute,
+                            mingap_fraction: &mut mingap_fraction,
+                            minextent_fraction: &mut minextent_fraction,
+                            mindrop_sequence_fraction: &mut mindrop_sequence_fraction,
+                            minattribute_fraction: &mut minattribute_fraction,
+                            gaps: &mut gaps,
+                            extents: &mut extents,
+                            drop_sequences: &mut drop_sequences,
+                            attribute_values: &mut attribute_values,
+                            kept_gaps: &mut kept_gaps,
+                            kept_extents: &mut kept_extents,
+                            kept_drop_sequences: &mut kept_drop_sequences,
+                            kept_attribute_values: &mut kept_attribute_values,
+                        },
+                        false,
+                    ) {
+                        RetryOutcome::Again => {
+                            line_detail += 1;
+                            line_detail = next_detail(line_detail);
+                            continue;
+                        }
+                        RetryOutcome::Fail => {
+                            res.len = -1;
+                            return res;
+                        }
+                        RetryOutcome::Abort(message) => {
+                            res.len = -1;
+                            res.error = Some(message);
+                            return res;
+                        }
+                        RetryOutcome::ReduceDetail => {}
+                    }
+                }
+            }
+        }
 
         for (li, layer) in layer_list.iter_mut() {
             let layername = &store.layers[*li as usize].name;
@@ -1763,7 +2164,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     .filter(|f| f.t as i32 != VT_POINT)
                     .map(|f| f.geometry.len())
                     .sum();
-                if features.len() >= 16 && work >= 50_000 {
+                if features.len() >= 16 && work >= 16_000 {
                     par_each_mut(&ctx.helpers, features, |i, f| {
                         simplify_and_scale(ctx, i, f, z, tx, ty, maxzoom, shared_nodes)
                     });
@@ -1910,17 +2311,6 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             }
         }
 
-        // Count of features that reached collection before simplification and
-        // coalescing, extrapolated across skipped features. When
-        // `too_many_features` or `too_many_bytes` cut collection short, using
-        // only the post-cleanup count can drop below the limit and stall
-        // threshold retries (felt/tippecanoe#378).
-        let mut collected_feature_count =
-            lead_features_count + other_multiplier_cluster_features_count;
-        if kept > 0 {
-            collected_feature_count = collected_feature_count.wrapping_mul(skipped + kept) / kept;
-        }
-
         // Under `--fast`, skip full LayerEnc building, MVT encoding, and gzip
         // when the tile already exceeds the feature limit or a cheap two-point
         // marginal sample shows the compressed size is well above the byte limit.
@@ -2018,7 +2408,8 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                     RetryOutcome::ReduceDetail => unreachable!(),
                 }
-            } else if o.mlt.is_none()
+            } else if !already_probed
+                && o.mlt.is_none()
                 && !o.p(P_KILOBYTE_LIMIT)
                 && nonempty_features >= 4096
                 && can_drop_as_needed(o, z, cluster_maxzoom)
@@ -2623,6 +3014,167 @@ fn estimate_tile_size(
     let marginal = s2.saturating_sub(s1) as f64 / (n2 - n1) as f64;
     let remaining = adjusted_nonempty.saturating_sub(n1 as u64) as f64;
     Some(s1 as f64 + marginal * remaining)
+}
+
+/// Samples up to 1024 unsimplified features from `layers`, runs
+/// `simplify_and_scale` + polygon closing + `remove_noop` on just the sample,
+/// and returns `(n1, s1, marginal_bytes_per_nonempty, nonempty_ratio)`.
+#[allow(clippy::too_many_arguments)]
+fn pre_probe_layers(
+    ctx: &Ctx<'_>,
+    ax: &Attrs<'_>,
+    layers: &[Option<LayerFeatures>],
+    z: i32,
+    tx: u32,
+    ty: u32,
+    maxzoom: i32,
+    tile_detail: i32,
+    shared_nodes: &DrawVec,
+) -> Option<(usize, usize, f64, f64)> {
+    let mut ordered: Vec<(u32, &LayerFeatures)> = layers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| l.as_ref().map(|l| (i as u32, l)))
+        .collect();
+    ordered.sort_by_key(|(i, _)| ctx.layer_rank[*i as usize]);
+    pre_probe_slices(
+        ctx,
+        ax,
+        &ordered,
+        z,
+        tx,
+        ty,
+        maxzoom,
+        tile_detail,
+        shared_nodes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pre_probe_layer_list(
+    ctx: &Ctx<'_>,
+    ax: &Attrs<'_>,
+    layer_list: &[(u32, LayerFeatures)],
+    z: i32,
+    tx: u32,
+    ty: u32,
+    maxzoom: i32,
+    tile_detail: i32,
+    shared_nodes: &DrawVec,
+) -> Option<(usize, usize, f64, f64)> {
+    let ordered: Vec<(u32, &LayerFeatures)> = layer_list.iter().map(|(li, lf)| (*li, lf)).collect();
+    pre_probe_slices(
+        ctx,
+        ax,
+        &ordered,
+        z,
+        tx,
+        ty,
+        maxzoom,
+        tile_detail,
+        shared_nodes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pre_probe_slices(
+    ctx: &Ctx<'_>,
+    ax: &Attrs<'_>,
+    ordered: &[(u32, &LayerFeatures)],
+    z: i32,
+    tx: u32,
+    ty: u32,
+    maxzoom: i32,
+    tile_detail: i32,
+    shared_nodes: &DrawVec,
+) -> Option<(usize, usize, f64, f64)> {
+    const N1: usize = 192;
+    const N2: usize = 384;
+    let total_raw: usize = ordered.iter().map(|(_, lf)| lf.features.len()).sum();
+    if total_raw < N2 * 2 {
+        return None;
+    }
+    let stride = (total_raw / N2).max(1);
+    let mut seen: usize = 0;
+    let mut sample_total: usize = 0;
+    let mut sampled_layers: Vec<(u32, LayerFeatures)> = Vec::with_capacity(ordered.len());
+    for &(li, lf) in ordered {
+        let mut feats: Vec<TF> = Vec::new();
+        for f in &lf.features {
+            let take = seen.is_multiple_of(stride) && sample_total < N2;
+            seen += 1;
+            if take {
+                let mut cloned = f.clone();
+                if cloned.clustered > 0 {
+                    cloned.cluster_at = cloned.extra().full_keys.len() as u32;
+                }
+                if let Some(x) = cloned.extra.as_deref_mut() {
+                    for v in x.full_values.iter_mut() {
+                        if let Some(found) = v.s.find('\0') {
+                            v.s.truncate(found);
+                        }
+                    }
+                }
+                feats.push(cloned);
+                sample_total += 1;
+            }
+        }
+        if !feats.is_empty() {
+            sampled_layers.push((
+                li,
+                LayerFeatures {
+                    features: feats,
+                    multiplier_cluster_size: lf.multiplier_cluster_size,
+                },
+            ));
+        }
+    }
+    if sample_total < N2 / 2 {
+        return None;
+    }
+
+    let mut sample_nonempty: usize = 0;
+    for (_, lf) in &mut sampled_layers {
+        let features = &mut lf.features;
+        let work: usize = features
+            .iter()
+            .filter(|f| f.t as i32 != VT_POINT)
+            .map(|f| f.geometry.len())
+            .sum();
+        if features.len() >= 16 && work >= 50_000 {
+            par_each_mut(&ctx.helpers, features, |i, f| {
+                simplify_and_scale(ctx, i, f, z, tx, ty, maxzoom, shared_nodes);
+            });
+        } else {
+            for (i, f) in features.iter_mut().enumerate() {
+                simplify_and_scale(ctx, i, f, z, tx, ty, maxzoom, shared_nodes);
+            }
+        }
+        for f in features.iter_mut() {
+            let t = f.t as i32;
+            if t == VT_POLYGON {
+                f.geometry = close_poly(&mut f.geometry);
+            }
+            if t == VT_LINE || t == VT_POLYGON {
+                f.geometry = remove_noop(std::mem::take(&mut f.geometry), t, 0);
+            }
+            if !f.geometry.is_empty() {
+                sample_nonempty += 1;
+            }
+        }
+    }
+    if sample_nonempty < 64 {
+        return None;
+    }
+
+    let (n1, s1) = sample_gzip_len(ctx, ax, &sampled_layers, tile_detail, 1, true, N1)?;
+    let (n2, s2) = sample_gzip_len(ctx, ax, &sampled_layers, tile_detail, 1, false, N2)?;
+    if n2 <= n1 {
+        return None;
+    }
+    let marginal = s2.saturating_sub(s1) as f64 / (n2 - n1) as f64;
+    let nonempty_ratio = sample_nonempty as f64 / sample_total as f64;
+    Some((n1, s1, marginal, nonempty_ratio))
 }
 
 enum RetryOutcome {

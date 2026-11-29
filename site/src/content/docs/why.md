@@ -6,8 +6,8 @@ description: What manby is for, how it compares with tippecanoe and the other wa
 ## The short answer
 
 - **tippecanoe's tiles.** manby takes tippecanoe's options and makes the tiles tippecanoe makes. All 188 of tippecanoe's expected test outputs match, so a tippecanoe command works with `manby` in its place.
-- **Much faster.** Twelve to twenty times faster on a Mac and eight to fifteen times faster on Linux on the [benchmarks](../reference/benchmarks/), up to forty times where tippecanoe's disk slows it down, and faster with [`--as-needed-per-tile`](../guides/per-tile/) when tippecanoe's tiles are not required.
-- **Less memory.** In default mode, manby's peak memory is below tippecanoe's on every macOS benchmark, and was below tippecanoe's on the earlier Linux runs too.
+- **Much faster.** Twelve to twenty times faster on a Mac and ten to sixteen times faster on Linux on the [benchmarks](../reference/benchmarks/), up to forty-eight times where tippecanoe's disk slows it down, and faster with [`--as-needed-per-tile`](../guides/per-tile/) when tippecanoe's tiles are not required.
+- **Less memory.** In default mode, manby's peak memory is below tippecanoe's on every macOS benchmark (less than half for the points), and near tippecanoe's on the 12-core Linux machine where tippecanoe rounds down to 8 cores.
 - **Larger than memory.** With [`--memory-budget`](../guides/memory/), 40 million points take 79 seconds in 1.1 GB, where tippecanoe takes 652 seconds and 10 GB.
 - **tile-join too.** [`manby join`](../guides/join/) makes tile-join's tiles, two to thirty-five times faster.
 - **MapLibre Tiles.** [`--tile-format=mlt`](../guides/mlt/) writes MLT as well as Mapbox Vector Tiles.

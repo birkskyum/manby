@@ -6,7 +6,7 @@
 [![Homebrew](https://img.shields.io/badge/homebrew-birkskyum%2Ftap-orange)](https://github.com/birkskyum/homebrew-tap)
 [![release](https://img.shields.io/github/v/release/birkskyum/manby)](https://github.com/birkskyum/manby/releases)
 
-manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and from DuckDB queries and data frames in Python and R. It makes the same tiles as [tippecanoe](https://github.com/felt/tippecanoe), in less memory, twelve to twenty times faster on a Mac and eight to fifteen times faster on Linux, more where tippecanoe's disk slows it down. `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
+manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and from DuckDB queries and data frames in Python and R. It makes the same tiles as [tippecanoe](https://github.com/felt/tippecanoe), ten to twenty times faster on macOS and Linux, more where tippecanoe's disk slows it down. `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
 
 The `manby` command takes tippecanoe's options:
 
@@ -67,19 +67,19 @@ On macOS, on an Apple M5 Max with 18 cores and 128 GB:
 | 85,186 census tracts at `-z12`, 312,073 tiles | 46.6 s, 566 MB | 2.98 s, 478 MB | 15.6x |
 | 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 24.8 s, 554 MB | 2.01 s, 519 MB | 12.3x |
 
-On Linux, on a Lenovo Yoga Slim 7x with a Snapdragon X Elite (12 cores, 32 GB), running Arch Linux ARM (measured on an earlier 0.2 release, before the macOS refresh above):
+On Linux, on a Lenovo Yoga Slim 7x with a Snapdragon X Elite (12 cores, 32 GB), running Arch Linux ARM:
 
 | Benchmark | tippecanoe | manby | |
 | --- | --- | --- | --- |
-| 4 million points, `-zg --drop-densest-as-needed` | 88.5 s, 1,088 MB | 5.86 s, 994 MB | 15.1x |
-| The same points, clustered within 10 pixels, summing `value` | 82.5 s, 1,028 MB | 6.02 s, 974 MB | 13.7x |
-| The same points, `-zg --cluster-densest-as-needed` | 89.6 s, 1,165 MB | 6.37 s, 1,000 MB | 14.1x |
-| The same points, `-zg -r1 --cluster-densest-as-needed`, summing `value` | 133.6 s, 1,498 MB | 13.9 s, 1,152 MB | 9.6x |
-| 17,522 roads at `-z14`, 122,725 tiles | 59.0 s, 240 MB | 1.51 s, 236 MB | 39.1x |
-| 85,186 census tracts at `-z12`, 312,073 tiles | 196.8 s, 456 MB | 7.77 s, 360 MB | 25.3x |
-| 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 36.1 s, 451 MB | 4.46 s, 379 MB | 8.1x |
+| 4 million points, `-zg --drop-densest-as-needed` | 88.5 s, 1,088 MB | 5.56 s, 1,187 MB | 15.9x |
+| The same points, clustered within 10 pixels, summing `value` | 82.5 s, 1,028 MB | 5.54 s, 1,080 MB | 14.9x |
+| The same points, `-zg --cluster-densest-as-needed` | 89.6 s, 1,165 MB | 6.08 s, 1,199 MB | 14.7x |
+| The same points, `-zg -r1 --cluster-densest-as-needed`, summing `value` | 133.6 s, 1,498 MB | 11.63 s, 1,516 MB | 11.5x |
+| 17,522 roads at `-z14`, 122,725 tiles | 59.0 s, 240 MB | 1.23 s, 339 MB | 48.0x |
+| 85,186 census tracts at `-z12`, 312,073 tiles | 196.8 s, 456 MB | 5.26 s, 500 MB | 37.4x |
+| 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 36.1 s, 451 MB | 3.60 s, 522 MB | 10.0x |
 
-On this machine tippecanoe uses 8 of the 12 cores, since it rounds its thread count down to a power of 2, which keeps its memory low, while manby uses all 12. tippecanoe is slow on the runs with many tiles here because it writes PMTiles by way of a SQLite database next to the output, on a btrfs filesystem that compresses with zstd. With the output in memory instead, roads take it 27 s rather than 59. The kernel also backs memory with 2 MB pages wherever it can (transparent huge pages set to `always`, as Arch sets them), which adds about a tenth to manby's figures, and leaves its roads only just below tippecanoe's. `bench/` has the data, the scripts and how the Linux numbers were made.
+On this machine tippecanoe uses 8 of the 12 cores, since it rounds its thread count down to a power of 2, which keeps its memory low, while manby uses all 12. tippecanoe is slow on the runs with many tiles here because it writes PMTiles by way of a SQLite database next to the output, on a btrfs filesystem that compresses with zstd. With the output in memory instead, roads take it 27 s rather than 59. The kernel also backs memory with 2 MB pages wherever it can (transparent huge pages set to `always`, as Arch sets them), and the Linux arm64 release binary uses 64 KB jemalloc pages for 64 KB-page kernels, which together put manby's peak memory slightly above tippecanoe's here. `bench/` has the data, the scripts and how the Linux numbers were made.
 
 For every run the tiles decode to exactly what tippecanoe makes, with one exception. tippecanoe's arm64 builds, from Apple's clang on macOS and from GCC on Linux, fuse multiplications and additions where its x86-64 build does not, and that changes a few tiles near the size limit. On these benchmarks it changes only the census tracts at `-zg`, here and 20 times over below. In the tracts, the zoom 0 tile comes out 6 bytes smaller compressed, so that tippecanoe's retry keeps other features. manby makes the same tiles on macOS and Linux alike, the tiles of tippecanoe's x86-64 build. Built for x86-64, or on arm64 with `-ffp-contract=off`, tippecanoe makes manby's tiles on the tracts too.
 
@@ -93,7 +93,7 @@ tippecanoe spends most of its time waiting on itself rather than computing. It w
 
 ## Memory
 
-In default mode, manby's peak memory is below tippecanoe's on the macOS benchmarks, and was below tippecanoe's on the earlier Linux runs too. For inputs larger than memory, `--memory-budget` bounds it (default: half of the memory available at start, respecting Linux cgroup limits, capped at half of physical memory). Past the budget, the features and the tile data live in an unlinked temporary file in the `-t` directory, mapped into memory, laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. `bench/large.sh` tiles inputs several times larger than a 1 GB budget, once each:
+In default mode, manby's peak memory is below tippecanoe's on every macOS benchmark, and near tippecanoe's on the 12-core Linux machine where tippecanoe rounds down to 8 cores. For inputs larger than memory, `--memory-budget` bounds it (default: half of the memory available at start, respecting Linux cgroup limits, capped at half of physical memory). Past the budget, the features and the tile data live in an unlinked temporary file in the `-t` directory, mapped into memory, laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. `bench/large.sh` tiles inputs several times larger than a 1 GB budget, once each:
 
 | Input | System | tippecanoe | manby, `--memory-budget=1G` |
 | --- | --- | --- | --- |
@@ -118,17 +118,17 @@ On the same machines, median of three runs, against tile-join 2.82.0, the C++. F
 | Benchmark | System | tile-join | manby join | |
 | --- | --- | --- | --- | --- |
 | The tracts at `-z12` (312,073 tiles) copied to PMTiles | macOS | 21.9 s, 589 MB | 0.63 s, 161 MB | 34.8x |
-| | Linux | 24.2 s, 461 MB | 1.05 s, 185 MB | 23.1x |
+| | Linux | 24.2 s, 461 MB | 1.17 s, 196 MB | 20.7x |
 | The same, to MBTiles | macOS | 16.6 s, 560 MB | 1.19 s, 380 MB | 13.9x |
-| | Linux | 20.4 s, 463 MB | 1.28 s, 371 MB | 16.0x |
+| | Linux | 20.4 s, 463 MB | 1.36 s, 383 MB | 15.0x |
 | The same tracts joined to a CSV keyed on `GEOID` | macOS | 22.6 s, 652 MB | 1.09 s, 296 MB | 20.7x |
-| | Linux | 25.9 s, 556 MB | 1.92 s, 325 MB | 13.5x |
+| | Linux | 25.9 s, 556 MB | 2.10 s, 327 MB | 12.3x |
 | The points and the tracts, both `-zg`, merged to PMTiles | macOS | 1.20 s, 701 MB | 0.38 s, 269 MB | 3.2x |
-| | Linux | 1.62 s, 573 MB | 0.68 s, 249 MB | 2.4x |
+| | Linux | 1.62 s, 573 MB | 0.78 s, 269 MB | 2.1x |
 | The same, to MBTiles | macOS | 1.15 s, 707 MB | 0.40 s, 273 MB | 2.9x |
-| | Linux | 1.51 s, 567 MB | 0.69 s, 258 MB | 2.2x |
+| | Linux | 1.51 s, 567 MB | 0.76 s, 274 MB | 2.0x |
 | Counties at `-z5` and tracts at `-z9`, with `--overzoom` | macOS | 3.87 s, 592 MB | 0.39 s, 182 MB | 9.9x |
-| | Linux | 5.99 s, 440 MB | 0.72 s, 196 MB | 8.3x |
+| | Linux | 5.99 s, 440 MB | 0.64 s, 231 MB | 9.4x |
 
 The merges spend most of their time on a hundred tiles near the 500 KB limit, which manby join, like tile-join, has to compress with zlib to check their size. `bench/join.sh` has the benchmarks.
 

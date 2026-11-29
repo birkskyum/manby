@@ -6,7 +6,7 @@
 [![Homebrew](https://img.shields.io/badge/homebrew-birkskyum%2Ftap-orange)](https://github.com/birkskyum/homebrew-tap)
 [![release](https://img.shields.io/github/v/release/birkskyum/manby)](https://github.com/birkskyum/manby/releases)
 
-manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and from DuckDB queries and data frames in Python and R. It makes the same tiles as [tippecanoe](https://github.com/felt/tippecanoe), in less memory, ten to eighteen times faster on a Mac and eight to fifteen times faster on Linux, more where tippecanoe's disk slows it down. `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
+manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and from DuckDB queries and data frames in Python and R. It makes the same tiles as [tippecanoe](https://github.com/felt/tippecanoe), in less memory, eleven to eighteen times faster on a Mac and eight to fifteen times faster on Linux, more where tippecanoe's disk slows it down. `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
 
 The `manby` command takes tippecanoe's options:
 
@@ -59,13 +59,13 @@ On macOS, on an Apple M5 Max with 18 cores and 128 GB:
 
 | Benchmark | tippecanoe | manby | |
 | --- | --- | --- | --- |
-| 4 million points, `-zg --drop-densest-as-needed` | 61.4 s, 2,276 MB | 3.44 s, 919 MB | 17.8x |
-| The same points, `-zg -r1 --cluster-distance=10 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 54.4 s, 1,318 MB | 3.88 s, 891 MB | 14.0x |
-| The same points, `-zg --cluster-densest-as-needed` | 59.8 s, 2,330 MB | 4.07 s, 916 MB | 14.7x |
-| The same points, `-zg -r1 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 87.7 s, 3,443 MB | 7.82 s, 1,115 MB | 11.2x |
-| 17,522 roads at `-z14`, 122,725 tiles | 11.8 s, 327 MB | 0.81 s, 177 MB | 14.5x |
-| 85,186 census tracts at `-z12`, 312,073 tiles | 46.6 s, 566 MB | 3.78 s, 338 MB | 12.3x |
-| 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 24.8 s, 554 MB | 2.27 s, 366 MB | 10.9x |
+| 4 million points, `-zg --drop-densest-as-needed` | 61.4 s, 2,276 MB | 3.36 s, 927 MB | 18.3x |
+| The same points, `-zg -r1 --cluster-distance=10 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 54.4 s, 1,318 MB | 3.60 s, 888 MB | 15.1x |
+| The same points, `-zg --cluster-densest-as-needed` | 59.8 s, 2,330 MB | 3.78 s, 916 MB | 15.8x |
+| The same points, `-zg -r1 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 87.7 s, 3,443 MB | 7.67 s, 1,129 MB | 11.4x |
+| 17,522 roads at `-z14`, 122,725 tiles | 11.8 s, 327 MB | 0.73 s, 234 MB | 16.2x |
+| 85,186 census tracts at `-z12`, 312,073 tiles | 46.6 s, 566 MB | 3.14 s, 446 MB | 14.8x |
+| 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 24.8 s, 554 MB | 1.99 s, 468 MB | 12.5x |
 
 On Linux, on a Lenovo Yoga Slim 7x with a Snapdragon X Elite (12 cores, 32 GB), running Arch Linux ARM:
 

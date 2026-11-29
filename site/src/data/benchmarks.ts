@@ -35,13 +35,13 @@ type Pair = { tippecanoe: Figures; manby: Figures };
 
 /** An Apple M5 Max with 18 cores and 128 GB. */
 export const macos: Record<Run, Pair> = {
-	points: { tippecanoe: [61.4, 2276], manby: [3.44, 919] },
-	'points-cluster': { tippecanoe: [54.4, 1318], manby: [3.88, 891] },
-	'cluster-densest': { tippecanoe: [59.8, 2330], manby: [4.07, 916] },
-	'cluster-r1-sum': { tippecanoe: [87.7, 3443], manby: [7.82, 1115] },
-	'roads-z14': { tippecanoe: [11.8, 327], manby: [0.81, 177] },
-	'tracts-z12': { tippecanoe: [46.6, 566], manby: [3.78, 338] },
-	tracts: { tippecanoe: [24.8, 554], manby: [2.27, 366] },
+	points: { tippecanoe: [61.4, 2276], manby: [3.36, 927] },
+	'points-cluster': { tippecanoe: [54.4, 1318], manby: [3.6, 888] },
+	'cluster-densest': { tippecanoe: [59.8, 2330], manby: [3.78, 916] },
+	'cluster-r1-sum': { tippecanoe: [87.7, 3443], manby: [7.67, 1129] },
+	'roads-z14': { tippecanoe: [11.8, 327], manby: [0.73, 234] },
+	'tracts-z12': { tippecanoe: [46.6, 566], manby: [3.14, 446] },
+	tracts: { tippecanoe: [24.8, 554], manby: [1.99, 468] },
 };
 
 /** A Lenovo Yoga Slim 7x with a Snapdragon X Elite, 12 cores and 32 GB. */

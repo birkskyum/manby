@@ -46,13 +46,13 @@ export const macos: Record<Run, Pair> = {
 
 /** A Lenovo Yoga Slim 7x with a Snapdragon X Elite, 12 cores and 32 GB. */
 export const linux: Record<Run, Pair> = {
-	points: { tippecanoe: [88.5, 1088], manby: [5.86, 994] },
-	'points-cluster': { tippecanoe: [82.5, 1028], manby: [6.02, 974] },
-	'cluster-densest': { tippecanoe: [89.6, 1165], manby: [6.37, 1000] },
-	'cluster-r1-sum': { tippecanoe: [133.6, 1498], manby: [13.9, 1152] },
-	'roads-z14': { tippecanoe: [59.0, 240], manby: [1.51, 236] },
-	'tracts-z12': { tippecanoe: [196.8, 456], manby: [7.77, 360] },
-	tracts: { tippecanoe: [36.1, 451], manby: [4.46, 379] },
+	points: { tippecanoe: [88.5, 1088], manby: [5.56, 1187] },
+	'points-cluster': { tippecanoe: [82.5, 1028], manby: [5.54, 1080] },
+	'cluster-densest': { tippecanoe: [89.6, 1165], manby: [6.08, 1199] },
+	'cluster-r1-sum': { tippecanoe: [133.6, 1498], manby: [11.63, 1516] },
+	'roads-z14': { tippecanoe: [59.0, 240], manby: [1.23, 339] },
+	'tracts-z12': { tippecanoe: [196.8, 456], manby: [5.26, 500] },
+	tracts: { tippecanoe: [36.1, 451], manby: [3.6, 522] },
 };
 
 /** With --memory-budget=1G for manby, once each. */
@@ -74,17 +74,17 @@ export const tylertoo: { name: string; tylertoo: Figures; manby: Figures }[] = [
 /** manby join against tile-join 2.82.0, medians of three runs. */
 export const join: { name: string; system: string; tileJoin: Figures; manby: Figures }[] = [
 	{ name: 'Copy to PMTiles', system: 'macOS', tileJoin: [21.9, 589], manby: [0.63, 161] },
-	{ name: 'Copy to PMTiles', system: 'Linux', tileJoin: [24.2, 461], manby: [1.05, 185] },
+	{ name: 'Copy to PMTiles', system: 'Linux', tileJoin: [24.2, 461], manby: [1.17, 196] },
 	{ name: 'Copy to MBTiles', system: 'macOS', tileJoin: [16.6, 560], manby: [1.19, 380] },
-	{ name: 'Copy to MBTiles', system: 'Linux', tileJoin: [20.4, 463], manby: [1.28, 371] },
+	{ name: 'Copy to MBTiles', system: 'Linux', tileJoin: [20.4, 463], manby: [1.36, 383] },
 	{ name: 'Join a CSV', system: 'macOS', tileJoin: [22.6, 652], manby: [1.09, 296] },
-	{ name: 'Join a CSV', system: 'Linux', tileJoin: [25.9, 556], manby: [1.92, 325] },
+	{ name: 'Join a CSV', system: 'Linux', tileJoin: [25.9, 556], manby: [2.1, 327] },
 	{ name: 'Merge to PMTiles', system: 'macOS', tileJoin: [1.2, 701], manby: [0.38, 269] },
-	{ name: 'Merge to PMTiles', system: 'Linux', tileJoin: [1.62, 573], manby: [0.68, 249] },
+	{ name: 'Merge to PMTiles', system: 'Linux', tileJoin: [1.62, 573], manby: [0.78, 269] },
 	{ name: 'Merge to MBTiles', system: 'macOS', tileJoin: [1.15, 707], manby: [0.4, 273] },
-	{ name: 'Merge to MBTiles', system: 'Linux', tileJoin: [1.51, 567], manby: [0.69, 258] },
+	{ name: 'Merge to MBTiles', system: 'Linux', tileJoin: [1.51, 567], manby: [0.76, 274] },
 	{ name: 'Overzoom', system: 'macOS', tileJoin: [3.87, 592], manby: [0.39, 182] },
-	{ name: 'Overzoom', system: 'Linux', tileJoin: [5.99, 440], manby: [0.72, 196] },
+	{ name: 'Overzoom', system: 'Linux', tileJoin: [5.99, 440], manby: [0.64, 231] },
 ];
 
 export type Program = { key: string; label: string; tone: 'manby' | 'other' };

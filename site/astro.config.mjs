@@ -18,7 +18,7 @@ const card = [
 		tag: 'meta',
 		attrs: {
 			property: 'og:image:alt',
-			content: 'manby, 8 to 20 times faster than tippecanoe. Same options, same tiles, less memory. Tiling 4 million points takes tippecanoe 61.4 seconds and manby 3.10.',
+			content: 'manby, 10 to 20 times faster than tippecanoe. Same options, same tiles, less memory. Tiling 4 million points takes tippecanoe 61.4 seconds and manby 3.10.',
 		},
 	},
 	{ tag: 'meta', attrs: { name: 'twitter:image', content: `${site}${base}/og.png` } },
@@ -31,7 +31,7 @@ export default defineConfig({
 		starlight({
 			title: 'manby',
 			description:
-				'Builds vector tilesets from geographic features. The same tiles as tippecanoe, eight to twenty times faster, in less memory.',
+				'Builds vector tilesets from geographic features. The same tiles as tippecanoe, ten to twenty times faster.',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/birkskyum/manby' }],
 			head: card,
 			// global.css first: its @layer order has to come before any other

@@ -24,17 +24,38 @@ use tippecanoe::jsonpull::{JsonPull, JsonType};
 use tippecanoe::platform::FileAt;
 use tippecanoe::pmtiles::{self, EntryV3, HeaderV3};
 
+use crate::mlt::TileFormat;
 use crate::{Error, Result};
+
+/// File extension of a tile in a directory tileset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileExt {
+    Pbf,
+    Mvt,
+    Mlt,
+}
+
+impl TileExt {
+    fn extension(self) -> &'static str {
+        match self {
+            TileExt::Pbf => ".pbf",
+            TileExt::Mvt => ".mvt",
+            TileExt::Mlt => ".mlt",
+        }
+    }
+}
 
 /// Where a tile's data is.
 #[derive(Clone, Debug)]
 pub enum Loc {
     /// In the PMTiles archive.
     Range { offset: u64, len: u32 },
-    /// Read already (MBTiles rows, overzoomed tiles).
+    /// Read already (MBTiles rows).
     Data(Arc<[u8]>),
-    /// A file of the directory, `.pbf` or `.mvt`.
-    File { mvt: bool },
+    /// Made by overzooming, always uncompressed MVT.
+    Overzoom(Arc<[u8]>),
+    /// A file of the directory: `.pbf`, `.mvt` or `.mlt`.
+    File { ext: TileExt },
 }
 
 /// A tile's data, borrowed from the archive where it can be.
@@ -77,7 +98,7 @@ impl TileRef {
     pub fn size(&self) -> u64 {
         match &self.loc {
             Loc::Range { len, .. } => *len as u64,
-            Loc::Data(d) => d.len() as u64,
+            Loc::Data(d) | Loc::Overzoom(d) => d.len() as u64,
             Loc::File { .. } => 0,
         }
     }
@@ -94,6 +115,8 @@ pub struct Source {
     /// The name as given, which messages and the metadata use.
     pub name: String,
     pub kind: Kind,
+    /// The tile encoding stored in this tileset (MVT or MLT).
+    pub tile_format: TileFormat,
     /// The tileset says tippecanoe or tile-join made it (see `key.rs`).
     pub tippecanoe_made: bool,
     /// PMTiles: the archive, for reading tiles, and its mapping, for directories.
@@ -284,11 +307,22 @@ impl Source {
             std::fs::metadata(fname).is_ok_and(|st| tippecanoe::platform::mode_is_dir(&st));
         if is_dir {
             let tiles = enumerate_dirtiles(fname, minzoom, maxzoom)?;
-            let generator = dir_generator(fname);
+            let (generator, format_meta) = dir_meta(fname);
+            let tile_format = if format_meta.as_deref() == Some("mlt")
+                || tiles
+                    .iter()
+                    .any(|t| matches!(t.loc, Loc::File { ext: TileExt::Mlt }))
+            {
+                TileFormat::Mlt
+            } else {
+                TileFormat::Mvt
+            };
             Ok(Source {
                 name: fname.to_string(),
                 kind: Kind::Dir,
-                tippecanoe_made: tippecanoe_generator(generator.as_deref()),
+                tile_format,
+                tippecanoe_made: tile_format == TileFormat::Mvt
+                    && tippecanoe_generator(generator.as_deref()),
                 file: None,
                 map: None,
                 db: None,
@@ -334,13 +368,22 @@ impl Source {
         });
         entries.retain(|e| e.z >= minzoom as i64 && e.z <= maxzoom as i64);
 
-        let generator = pmtiles_metadata(&map, &header)
-            .ok()
-            .and_then(|o| json_string(&o, "generator"));
+        let meta = pmtiles_metadata(&map, &header).ok();
+        let generator = meta.as_ref().and_then(|o| json_string(o, "generator"));
+        let format_meta = meta.as_ref().and_then(|o| json_string(o, "format"));
+        let tile_format = if header.tile_type == crate::sink::pmtiles::TILETYPE_MLT
+            || format_meta.as_deref() == Some("mlt")
+        {
+            TileFormat::Mlt
+        } else {
+            TileFormat::Mvt
+        };
         Ok(Source {
             name: fname.to_string(),
             kind: Kind::Pmtiles,
-            tippecanoe_made: tippecanoe_generator(generator.as_deref()),
+            tile_format,
+            tippecanoe_made: tile_format == TileFormat::Mvt
+                && tippecanoe_generator(generator.as_deref()),
             file: Some(file),
             map: Some(map),
             db: None,
@@ -358,6 +401,13 @@ impl Source {
             .map_err(|msg| sqlite_error(format!("{}: select failed: {}", fname, msg)))?;
         let generator = metadata_text(&db, c"SELECT value from metadata where name = 'generator'")
             .map(|g| String::from_utf8_lossy(&g).into_owned());
+        let format_meta = metadata_text(&db, c"SELECT value from metadata where name = 'format'")
+            .map(|f| String::from_utf8_lossy(&f).into_owned());
+        let tile_format = if format_meta.as_deref() == Some("mlt") {
+            TileFormat::Mlt
+        } else {
+            TileFormat::Mvt
+        };
 
         // The rows are read on a thread of their own, on a connection of its
         // own, or on WebAssembly, which has no threads, all of them at once.
@@ -378,13 +428,24 @@ impl Source {
         Ok(Source {
             name: fname.to_string(),
             kind: Kind::Mbtiles,
-            tippecanoe_made: tippecanoe_generator(generator.as_deref()),
+            tile_format,
+            tippecanoe_made: tile_format == TileFormat::Mvt
+                && tippecanoe_generator(generator.as_deref()),
             file: None,
             map: None,
             db: Some(Mutex::new(db)),
             rows: Some(Mutex::new(receiver)),
             tiles: Mutex::new(None),
         })
+    }
+
+    /// The encoding of `t` (overzoomed tiles are always uncompressed MVT).
+    pub fn tile_format_of(&self, t: &TileRef) -> TileFormat {
+        match t.loc {
+            Loc::Overzoom(_) => TileFormat::Mvt,
+            Loc::File { ext: TileExt::Mlt } => TileFormat::Mlt,
+            Loc::File { .. } | Loc::Range { .. } | Loc::Data(_) => self.tile_format,
+        }
     }
 
     /// The next tiles in reading order, or None after the last.
@@ -413,7 +474,7 @@ impl Source {
     /// The data of tile `t`, from `map` if it is a mapping of this archive.
     pub fn data_in<'a>(&'a self, t: &TileRef, map: Option<&'a Mmap>) -> Result<TileData<'a>> {
         match &t.loc {
-            Loc::Data(d) => Ok(TileData::Shared(d.clone())),
+            Loc::Data(d) | Loc::Overzoom(d) => Ok(TileData::Shared(d.clone())),
             Loc::Range { offset, len } if map.is_some() => {
                 let start = *offset as usize;
                 match map.and_then(|m| m.get(start..start.saturating_add(*len as usize))) {
@@ -444,15 +505,8 @@ impl Source {
                 })?;
                 Ok(TileData::Shared(buf.into()))
             }
-            Loc::File { mvt } => {
-                let path = format!(
-                    "{}/{}/{}/{}{}",
-                    self.name,
-                    t.z,
-                    t.x,
-                    t.y,
-                    if *mvt { ".mvt" } else { ".pbf" }
-                );
+            Loc::File { ext } => {
+                let path = format!("{}/{}/{}/{}{}", self.name, t.z, t.x, t.y, ext.extension());
                 Ok(TileData::Shared(
                     std::fs::read(path).unwrap_or_default().into(),
                 ))
@@ -506,13 +560,27 @@ impl Source {
                 Ok(map[offset as usize..end].to_vec())
             }
             Kind::Dir => {
+                let ext = match self.tile_format {
+                    TileFormat::Mlt => TileExt::Mlt,
+                    TileFormat::Mvt => TileExt::Pbf,
+                };
                 let t = TileRef {
                     z,
                     x,
                     y,
-                    loc: Loc::File { mvt: false },
+                    loc: Loc::File { ext },
                 };
-                Ok(self.data(&t)?.to_vec())
+                let data = self.data(&t)?.to_vec();
+                if data.is_empty() && self.tile_format == TileFormat::Mvt {
+                    let mvt = TileRef {
+                        z,
+                        x,
+                        y,
+                        loc: Loc::File { ext: TileExt::Mvt },
+                    };
+                    return Ok(self.data(&mvt)?.to_vec());
+                }
+                Ok(data)
             }
         }
     }
@@ -640,11 +708,15 @@ fn tippecanoe_generator(generator: Option<&str>) -> bool {
     program == "tippecanoe" || program == "tile-join"
 }
 
-fn dir_generator(fname: &str) -> Option<String> {
-    let f = File::open(format!("{}/metadata.json", fname)).ok()?;
+fn dir_meta(fname: &str) -> (Option<String>, Option<String>) {
+    let Ok(f) = File::open(format!("{}/metadata.json", fname)) else {
+        return (None, None);
+    };
     let mut jp = JsonPull::begin_file(Box::new(std::io::BufReader::new(f)));
-    let o = jp.read_tree()?;
-    json_string(&o, "generator")
+    let Some(o) = jp.read_tree() else {
+        return (None, None);
+    };
+    (json_string(&o, "generator"), json_string(&o, "format"))
 }
 
 fn json_string(o: &tippecanoe::jsonpull::JsonTree, key: &str) -> Option<String> {
@@ -892,12 +964,20 @@ fn numeric(s: &[u8]) -> bool {
     !s.is_empty() && s.iter().all(|c| c.is_ascii_digit())
 }
 
-fn pbfname(s: &[u8]) -> bool {
+fn tile_ext(s: &[u8]) -> Option<TileExt> {
     let i = s
         .iter()
         .position(|c| !c.is_ascii_digit())
         .unwrap_or(s.len());
-    &s[i..] == b".pbf" || &s[i..] == b".mvt"
+    if i == 0 {
+        return None;
+    }
+    match &s[i..] {
+        b".pbf" => Some(TileExt::Pbf),
+        b".mvt" => Some(TileExt::Mvt),
+        b".mlt" => Some(TileExt::Mlt),
+        _ => None,
+    }
 }
 
 fn atoi_name(s: &[u8]) -> i32 {
@@ -913,7 +993,7 @@ fn enumerate_dirtiles(fname: &str, minzoom: i32, maxzoom: i32) -> Result<Vec<Til
             format!("{}: {}", path, crate::options::os_message(&e)),
         )
     };
-    let mut tiles: Vec<(i64, i64, i64, bool)> = Vec::new();
+    let mut tiles: Vec<(i64, i64, i64, TileExt)> = Vec::new();
     if let Ok(d1) = std::fs::read_dir(fname) {
         for dp in d1.map_while(std::result::Result::ok) {
             let name = dp.file_name();
@@ -936,9 +1016,8 @@ fn enumerate_dirtiles(fname: &str, minzoom: i32, maxzoom: i32) -> Result<Vec<Til
                 for dp3 in d3.map_while(std::result::Result::ok) {
                     let name3 = dp3.file_name();
                     let name3 = name3.as_encoded_bytes();
-                    if pbfname(name3) {
-                        let mvt = name3.windows(4).any(|w| w == b".mvt");
-                        tiles.push((tz as i64, tx as i64, atoi_name(name3) as i64, mvt));
+                    if let Some(ext) = tile_ext(name3) {
+                        tiles.push((tz as i64, tx as i64, atoi_name(name3) as i64, ext));
                     }
                 }
             }
@@ -948,11 +1027,11 @@ fn enumerate_dirtiles(fname: &str, minzoom: i32, maxzoom: i32) -> Result<Vec<Til
     tiles.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
     Ok(tiles
         .into_iter()
-        .map(|(z, x, y, mvt)| TileRef {
+        .map(|(z, x, y, ext)| TileRef {
             z,
             x,
             y,
-            loc: Loc::File { mvt },
+            loc: Loc::File { ext },
         })
         .collect())
 }

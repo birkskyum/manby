@@ -92,6 +92,8 @@ fn long_options_orig() -> Vec<LongOption> {
         heading("manby"),
         opt("compression", REQ, c(b'~')),
         opt("threads", REQ, c(b'~')),
+        opt("tile-format", REQ, c(b'~')),
+        opt("mlt-profile", REQ, c(b'~')),
         heading(""),
         opt("prevent", REQ, c(b'p')),
         opt("unidecode-data", REQ, c(b'~')),
@@ -352,6 +354,36 @@ pub fn parse_args(argv: &[String], commandline: String) -> Result<JoinOptions> {
                         }
                         o.threads = n as usize;
                     }
+                    "tile-format" => match crate::mlt::TileFormat::parse(&optarg) {
+                        Some(crate::mlt::TileFormat::Mlt) if !crate::mlt::AVAILABLE => {
+                            return Err(Error::new(
+                                EXIT_ARGS,
+                                format!("{}: {}", argv0, crate::mlt::NOT_BUILT),
+                            ));
+                        }
+                        Some(f) => o.tile_format = Some(f),
+                        None => {
+                            return Err(Error::new(
+                                EXIT_ARGS,
+                                format!(
+                                    "{}: --tile-format must be mvt or mlt, not {}",
+                                    argv0, optarg
+                                ),
+                            ));
+                        }
+                    },
+                    "mlt-profile" => match crate::mlt::MltProfile::parse(&optarg) {
+                        Some(p) => o.mlt_profile = Some(p),
+                        None => {
+                            return Err(Error::new(
+                                EXIT_ARGS,
+                                format!(
+                                    "{}: --mlt-profile must be web, native, min-size or fast, not {}",
+                                    argv0, optarg
+                                ),
+                            ));
+                        }
+                    },
                     _ => {
                         return Err(Error::new(
                             EXIT_ARGS,

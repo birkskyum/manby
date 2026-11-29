@@ -238,7 +238,7 @@ impl<'s> Reader<'s> {
                     z: self.zoom,
                     x: self.x,
                     y: self.y,
-                    loc: Loc::Data(made.data),
+                    loc: Loc::Overzoom(made.data),
                 },
                 true,
             );
@@ -341,10 +341,20 @@ impl<'s> Reader<'s> {
         }
         let mut parents: HashMap<Zxy, Decoded<'_>> = HashMap::new();
         for (p, b) in &bytes {
-            let decoded = Decoded::decode(b).map_err(|_| {
+            let decoded = Decoded::decode_format(b, source.tile_format).map_err(|detail| {
                 Error::new(
                     EXIT_PROTOBUF,
-                    format!("PBF decoding error in tile {}/{}/{}", p.0, p.1, p.2),
+                    match source.tile_format {
+                        crate::mlt::TileFormat::Mvt => {
+                            format!("PBF decoding error in tile {}/{}/{}", p.0, p.1, p.2)
+                        }
+                        crate::mlt::TileFormat::Mlt => {
+                            format!(
+                                "MLT decoding error in tile {}/{}/{}: {}",
+                                p.0, p.1, p.2, detail
+                            )
+                        }
+                    },
                 )
             })?;
             parents.insert(*p, decoded);

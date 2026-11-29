@@ -38,7 +38,7 @@ Two options make tiles that are not tippecanoe's.
 | Option | What it does |
 | --- | --- |
 | `--as-needed-per-tile` | A tile that is too big keeps the threshold it needed, and its zoom level is not made again with the highest. See [Fitting each tile on its own](../../guides/per-tile/). |
-| `--fast` | Checks the size limit on the bytes libdeflate makes of a tile, not zlib's, so no tile goes through zlib. A tile near the limit can keep other features than tippecanoe's. |
+| `--fast` | Checks the size limit on libdeflate bytes instead of zlib's, probes oversized tiles from a sample before encoding and compressing them in full, and updates `-as-needed` thresholds from surviving features so dense tiles converge in fewer retries. A tile near the limit can keep other features than tippecanoe's. |
 
 ## Options that take more
 

@@ -14,7 +14,7 @@ manby takes [tippecanoe's options](https://github.com/felt/tippecanoe#readme), a
 | `--shard=I/N` | Makes part `I` of `N` of the tileset, which `manby merge` puts together with the others. See [Builds split across machines](../../guides/shards/). |
 | `--shard-zoom=Z` | The zoom whose tiles the shards split, 6 unless given. |
 | `--largest-maximum-zoom-guess=Z` | Chooses the maximum zoom as `-zg` does, but no higher than `Z`. |
-| `--bbox=MINLON,MINLAT,MAXLON,MAXLAT` | Keeps the rows of GeoParquet and Arrow inputs whose bounding boxes overlap the box. See [GeoParquet, DuckDB and Python](../../guides/python/). |
+| `--bbox=MINLON,MINLAT,MAXLON,MAXLAT` | Keeps the rows of GeoParquet and Arrow inputs whose bounding boxes overlap the box. See [GeoParquet, Arrow and object storage](../../guides/geoparquet/). |
 | `--h3` | Bins each layer's points into H3 hexagons below a base zoom. See [H3 hexagons and categories](../../guides/h3/). |
 | `--h3-base-zoom=Z` | The zoom from which the points themselves show, two below the maximum zoom unless given. Implies `--h3`. |
 | `--h3-categories=NAME` | Counts the values of an attribute in each hexagon. Implies `--h3`. |
@@ -27,18 +27,19 @@ manby takes [tippecanoe's options](https://github.com/felt/tippecanoe#readme), a
 | `--supercluster-radius=PIXELS` | The radius of a cluster in pixels of a 512-pixel tile, 50 unless given. |
 | `--supercluster-min-points=N` | The fewest points that make a cluster, 2 unless given. |
 | `--cluster-categories=NAME` | Counts the values of an attribute in each cluster. `NAME:a,b` counts only `a` and `b` by name, and the rest together. |
-| `--use-attribute-for-minzoom=NAME` | Takes the lowest zoom each feature shows at from an attribute, as the `tippecanoe` object gives it in GeoJSON. See [Zooms from a column](../../guides/python/#zooms-from-a-column). |
+| `--use-attribute-for-minzoom=NAME` | Takes the lowest zoom each feature shows at from an attribute, as the `tippecanoe` object gives it in GeoJSON. See [Zooms from a column](../../guides/geoparquet/#zooms-from-a-column). |
 | `--use-attribute-for-maxzoom=NAME` | The same for the highest zoom each feature shows at. |
 | `--tile-format=mlt` | Writes [MapLibre Tiles](../../guides/mlt/) instead of Mapbox Vector Tiles. `mvt` is the default. |
 | `--mlt-profile=PROFILE` | The encodings MapLibre Tiles may use: `web`, the default, or `native`, `min-size` or `fast`. |
 | `--compression=zlib` | Stores every tile as zlib compresses it, for an archive that is byte for byte tippecanoe's. `libdeflate` is the default. See [Differences from tippecanoe](../differences/#archive-bytes). |
 
-Two options make tiles that are not tippecanoe's.
+One option makes tiles that are not tippecanoe's.
 
 | Option | What it does |
 | --- | --- |
-| `--as-needed-per-tile` | A tile that is too big keeps the threshold it needed, and its zoom level is not made again with the highest. See [Fitting each tile on its own](../../guides/per-tile/). |
-| `--fast` | Checks the size limit on libdeflate bytes instead of zlib's, probes oversized tiles from a sample before encoding and compressing them in full, and updates `-as-needed` thresholds from surviving features so dense tiles converge in fewer retries. A tile near the limit can keep other features than tippecanoe's. |
+| `--as-needed-per-tile` | A tile that is too big keeps the threshold it needed, and its zoom level is not made again with the highest. Also checks size limits on libdeflate bytes (unless `--compression=zlib`), probes oversized tiles from a sample, updates `-as-needed` thresholds from surviving features, and cleans coalesced polygons in one pass. See [Fitting each tile on its own](../../guides/per-tile/). |
+
+`--fast` from earlier 0.2 releases is accepted as a deprecated no-op.
 
 ## Options that take more
 

@@ -6,8 +6,8 @@ description: What manby is for, how it compares with tippecanoe and the other wa
 ## The short answer
 
 - **tippecanoe's tiles.** manby takes tippecanoe's options and makes the tiles tippecanoe makes. All 188 of tippecanoe's expected test outputs match, so a tippecanoe command works with `manby` in its place.
-- **Much faster.** Eight to eighteen times faster on the [benchmarks](../reference/benchmarks/), and up to forty times where tippecanoe's disk slows it down.
-- **Less memory.** manby's peak memory is below tippecanoe's on every benchmark, on macOS and on Linux.
+- **Much faster.** Twelve to twenty times faster on a Mac and eight to fifteen times faster on Linux on the [benchmarks](../reference/benchmarks/), up to forty times where tippecanoe's disk slows it down, and faster with [`--as-needed-per-tile`](../guides/per-tile/) when tippecanoe's tiles are not required.
+- **Less memory.** In default mode, manby's peak memory is below tippecanoe's on every macOS benchmark, and was below tippecanoe's on the earlier Linux runs too.
 - **Larger than memory.** With [`--memory-budget`](../guides/memory/), 40 million points take 79 seconds in 1.1 GB, where tippecanoe takes 652 seconds and 10 GB.
 - **tile-join too.** [`manby join`](../guides/join/) makes tile-join's tiles, two to thirty-five times faster.
 - **MapLibre Tiles.** [`--tile-format=mlt`](../guides/mlt/) writes MLT as well as Mapbox Vector Tiles.
@@ -18,8 +18,8 @@ description: What manby is for, how it compares with tippecanoe and the other wa
 | --- | --- | --- | --- | --- |
 | tippecanoe | C++ | GeoJSON, FlatGeobuf, CSV, Geobuf | Drops, coalesces or clusters features evenly across each zoom level until its tiles fit | In review |
 | <span class="whitespace-nowrap">tippecanoe-rs</span> | Rust | As tippecanoe | As tippecanoe, with its tiles | No |
-| manby | Rust, also from Python and R | As tippecanoe, GeoParquet (on disk or in object storage), Arrow, GeoPackage, Shapefile, DuckDB queries and data frames, and [other formats by way of GDAL](../guides/other-formats/) | As tippecanoe, with its tiles, or [each tile on its own](../guides/per-tile/), or [H3 hexagons](../guides/h3/) below a base zoom | Yes |
-| tylertoo | Rust, also from Python | GeoParquet | A size limit on each tile on its own, with its own thinning and simplification, so not tippecanoe's tiles | No |
+| manby | Rust, also from Python and R | As tippecanoe, [GeoParquet and Arrow](../guides/geoparquet/) (on disk or in object storage), GeoPackage, Shapefile, DuckDB queries and data frames, and [other formats by way of GDAL](../guides/other-formats/) | As tippecanoe, with its tiles, or [`--as-needed-per-tile`](../guides/per-tile/), or [H3 hexagons](../guides/h3/) below a base zoom | Yes |
+| tylertoo | Rust, also from Python | GeoParquet (best when Hilbert-sorted) | A size limit on each tile on its own, with its own thinning and simplification, plus GeoParquet `geo:overviews` | No |
 | planetiler | Java | OpenStreetMap, Shapefile, GeoPackage, GeoJSON, GeoParquet | A profile, in Java or YAML, decides what each zoom level keeps | Yes |
 | GDAL (ogr2ogr) | C++ | Almost any vector format | Each tile on its own, at a lower resolution past 500 kB, then only its largest features | No |
 | freestiler | Rust, from R and Python | Data frames, GeoParquet, DuckDB queries | A drop rate below a base zoom, clustering and coalescing, not fitted to a size limit | Experimental |
@@ -35,7 +35,12 @@ A line-by-line Rust port of tippecanoe, in [manby's repository](https://github.c
 
 ### tylertoo
 
-[tylertoo](https://github.com/geoparquet-io/tylertoo) tiles GeoParquet into PMTiles, from the command line or from Python, with remote reads and builds split across machines. It fits each tile on its own rather than a zoom level at a time, so its tiles are not tippecanoe's. manby does that too with [`--as-needed-per-tile`](../guides/per-tile/). On [manby's benchmarks](../reference/benchmarks/#against-tylertoo) it is faster on the census tracts and slower on points and roads, with three to eight times manby's memory.
+[tylertoo](https://github.com/geoparquet-io/tylertoo) and manby overlap on fast Rust tiling of GeoParquet (including remote object storage) into PMTiles, from the CLI or Python, with sharded builds across machines. They are built around different starting points:
+
+- **manby starts from tippecanoe.** It is a drop-in replacement for tippecanoe's options, output semantics, polygon cleaning and companion programs (`tile-join`, `tippecanoe-decode`, `tippecanoe-overzoom`). It reads GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet (sorted or not), Arrow, GeoPackage, Shapefile, DuckDB queries and R `sf` data frames, and adds MapLibre Tiles, H3 hexagons, Supercluster and `--memory-budget`.
+- **tylertoo starts from GeoParquet.** It expects Hilbert-sorted GeoParquet for best performance, writes its own per-tile thinning and simplification rather than tippecanoe's tiles, and supports multi-resolution `geo:overviews` embedded in GeoParquet.
+
+On [manby's benchmarks](../reference/benchmarks/#compared-with-tylertoo) compared with tylertoo 0.9.2 on Hilbert-sorted GeoParquet, manby with [`--as-needed-per-tile`](../guides/per-tile/) is faster on points and roads and roughly level on census tracts, while using less peak memory on every run (about half of tylertoo's on tracts to z12). In default mode, making tippecanoe's tiles, manby is slower than tylertoo on the census tracts and points, and faster on the roads.
 
 ### planetiler
 
@@ -43,7 +48,7 @@ A line-by-line Rust port of tippecanoe, in [manby's repository](https://github.c
 
 ### GDAL
 
-`ogr2ogr` writes vector tiles from anything GDAL reads, each tile on its own, cutting tiles over 500 kB down to their largest features. It is also the usual way into manby for the formats manby does not read.
+`ogr2ogr` writes vector tiles from anything GDAL reads, each tile on its own, cutting tiles over 500 kB down to their largest features. It is also the usual way into manby for formats manby does not read directly, such as File Geodatabases, GML, or OpenStreetMap extracts.
 
 ### freestiler
 
@@ -56,14 +61,15 @@ A line-by-line Rust port of tippecanoe, in [manby's repository](https://github.c
 ## When to use something else
 
 - **A basemap from OpenStreetMap.** planetiler, or tilemaker, with a profile such as OpenMapTiles. manby tiles the features it is given.
+- **GeoParquet-embedded `geo:overviews`.** [tylertoo](https://github.com/geoparquet-io/tylertoo) writes multi-resolution overviews inside GeoParquet files.
 - **Tiles that follow a live database.** PostGIS's `ST_AsMVT`, served by [Martin](https://maplibre.org/martin/), makes each tile when it is asked for.
 - **Small GeoJSON in a web map.** MapLibre's GeoJSON source, with geojson-vt.
 - **Small inputs.** They take seconds with tippecanoe too, and tippecanoe is the reference.
 
 ## When manby fits
 
-- **tippecanoe's tiles, in a fraction of the time.** Tilesets rebuilt often, in CI or every night, or many of them.
+- **tippecanoe's tiles, in a fraction of the time.** Tilesets rebuilt often, in CI or every night, or many of them, or with [`--as-needed-per-tile`](../guides/per-tile/) when tippecanoe's tiles are not required.
 - **Large inputs on a small machine.** `--memory-budget` keeps memory near a budget, at a fraction of tippecanoe's time.
-- **PMTiles for hosting.** manby writes PMTiles directly, ready for a bucket or a CDN.
-- **GeoParquet, DuckDB, Python and R.** manby reads GeoParquet and Arrow directly, from disk or object storage, and tiles DuckDB queries and data frames [from Python](../guides/python/) and [from R](../guides/r/).
-- **GeoPackage, Shapefile or OpenStreetMap.** GDAL's `ogr2ogr`, or any converter like it, makes FlatGeobuf of them, which manby reads in parallel. [Other formats](../guides/other-formats/) shows how.
+- **PMTiles or MapLibre Tiles for hosting.** manby writes PMTiles (MVT or [MLT](../guides/mlt/)) directly, ready for a bucket or a CDN.
+- **GeoParquet, DuckDB, Python and R.** manby reads [GeoParquet and Arrow](../guides/geoparquet/) directly from disk or object storage, and tiles DuckDB queries and data frames [from Python](../guides/python/) and [from R](../guides/r/).
+- **GeoPackage, Shapefile and GDAL formats.** manby reads [Shapefiles and GeoPackage directly](../guides/other-formats/), and tiles OpenStreetMap, File Geodatabase or GML extracts by way of FlatGeobuf.

@@ -24,7 +24,7 @@ mise use -g github:birkskyum/manby
 
 The [releases](https://github.com/birkskyum/manby/releases) have the program alone, for macOS on Apple silicon and Intel, for Linux on x86-64 and arm64, built for glibc 2.28 or later, or for musl, which runs on any Linux, and for Windows on x86-64 and arm64.
 
-cargo builds it, with Rust 1.90 or later, but without [MapLibre Tiles](../guides/mlt/).
+cargo builds it, with Rust 1.90 or later, without [MapLibre Tiles](../guides/mlt/) and remote URLs (`--features remote` adds URLs on Rust 1.90, and `--features mlt` adds MapLibre Tiles on Rust 1.98).
 
 ```sh
 cargo install manby
@@ -50,7 +50,9 @@ manby -zg --drop-densest-as-needed -o places.pmtiles places.geojson
 
 `-zg` chooses the maximum zoom from how close the features are. `--largest-maximum-zoom-guess=14` chooses it the same way but no higher than 14, for dense data that would otherwise get more zooms than the map needs.
 
-The input can be GeoJSON, newline-delimited GeoJSON (read in parallel with `-P`), FlatGeobuf, CSV, Geobuf, [GeoParquet or Arrow](../guides/python/), and GeoParquet in object storage or on the web, by URL. GeoPackage, Shapefile and OpenStreetMap data can be [converted to FlatGeobuf](../guides/other-formats/) with GDAL first. The output is a PMTiles archive, an MBTiles database, or a directory of tiles with `-e`.
+The input can be GeoJSON, newline-delimited GeoJSON (read in parallel with `-P`), FlatGeobuf, CSV, Geobuf, [GeoParquet or Arrow](../guides/geoparquet/) (on disk, in object storage, or on the web), or [Shapefile and GeoPackage](../guides/other-formats/). Other formats such as OpenStreetMap, File Geodatabase or GML can be [converted to FlatGeobuf](../guides/other-formats/) with GDAL first. The output is a PMTiles archive, an MBTiles database, or a directory of tiles with `-e`.
+
+When tippecanoe's tiles are not required, [`--as-needed-per-tile`](../guides/per-tile/) fits each tile on its own for faster builds and more detail in sparse tiles.
 
 Points can be clustered as tippecanoe clusters them, with their attributes accumulated.
 
@@ -61,7 +63,7 @@ manby -zg -r1 --cluster-distance=10 --cluster-densest-as-needed \
 
 ## From Python
 
-`pip install manby` also installs a Python module, which tiles files, DuckDB queries and data frames. [GeoParquet, DuckDB and Python](../guides/python/) has more.
+`pip install manby` also installs a Python module, which tiles files, DuckDB queries and data frames. [From Python](../guides/python/) has more.
 
 ```python
 import manby

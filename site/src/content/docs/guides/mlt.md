@@ -18,7 +18,7 @@ manby -zg --drop-densest-as-needed --tile-format=mlt -o places.pmtiles places.ge
 | `min-size` | The fewest bytes. Features can be sorted within a layer, so their drawing order can differ. |
 | `fast` | The quickest to encode. |
 
-manby from pip, uv or the [releases](https://github.com/birkskyum/manby/releases) writes MLT. The encoder, mlt-core, needs Rust 1.98, so built from source MLT output is a cargo feature.
+manby from Homebrew, pip, uv or the [releases](https://github.com/birkskyum/manby/releases) writes MLT. The encoder, mlt-core, needs Rust 1.98, so built from source MLT output is a cargo feature.
 
 ```sh
 cargo +1.98.1 install manby --features mlt

@@ -6,7 +6,7 @@
 [![Homebrew](https://img.shields.io/badge/homebrew-birkskyum%2Ftap-orange)](https://github.com/birkskyum/homebrew-tap)
 [![release](https://img.shields.io/github/v/release/birkskyum/manby)](https://github.com/birkskyum/manby/releases)
 
-manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and from DuckDB queries and data frames in Python and R. It makes the same tiles as [tippecanoe](https://github.com/felt/tippecanoe), in less memory, eleven to eighteen times faster on a Mac and eight to fifteen times faster on Linux, more where tippecanoe's disk slows it down. `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
+manby builds vector tilesets from GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, Arrow, GeoPackage or Shapefile features, GeoParquet in object storage, and from DuckDB queries and data frames in Python and R. It makes the same tiles as [tippecanoe](https://github.com/felt/tippecanoe), in less memory, twelve to twenty times faster on a Mac and eight to fifteen times faster on Linux, more where tippecanoe's disk slows it down. `manby join` is tippecanoe's tile-join, two to thirty-five times faster.
 
 The `manby` command takes tippecanoe's options:
 
@@ -32,7 +32,7 @@ manby runs on macOS, Linux and Windows.
 | R, from [R-universe](https://birkskyum.r-universe.dev/manby) | `install.packages("manby", repos = c("https://birkskyum.r-universe.dev", "https://cloud.r-project.org"))` |
 | The program alone | the [releases](https://github.com/birkskyum/manby/releases), for macOS, Linux and Windows on arm64 and x86-64 |
 
-cargo builds it without MapLibre Tiles and URLs, which `--features mlt,remote` adds, with Rust 1.98.
+cargo builds it without MapLibre Tiles and URLs; `--features remote` adds URLs on Rust 1.90, and `--features mlt` adds MapLibre Tiles on Rust 1.98.
 
 ## From Python and R
 
@@ -59,15 +59,15 @@ On macOS, on an Apple M5 Max with 18 cores and 128 GB:
 
 | Benchmark | tippecanoe | manby | |
 | --- | --- | --- | --- |
-| 4 million points, `-zg --drop-densest-as-needed` | 61.4 s, 2,276 MB | 3.36 s, 927 MB | 18.3x |
-| The same points, `-zg -r1 --cluster-distance=10 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 54.4 s, 1,318 MB | 3.60 s, 888 MB | 15.1x |
-| The same points, `-zg --cluster-densest-as-needed` | 59.8 s, 2,330 MB | 3.78 s, 916 MB | 15.8x |
-| The same points, `-zg -r1 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 87.7 s, 3,443 MB | 7.67 s, 1,129 MB | 11.4x |
-| 17,522 roads at `-z14`, 122,725 tiles | 11.8 s, 327 MB | 0.73 s, 234 MB | 16.2x |
-| 85,186 census tracts at `-z12`, 312,073 tiles | 46.6 s, 566 MB | 3.14 s, 446 MB | 14.8x |
-| 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 24.8 s, 554 MB | 1.99 s, 468 MB | 12.5x |
+| 4 million points, `-zg --drop-densest-as-needed` | 61.4 s, 2,276 MB | 3.10 s, 1,128 MB | 19.8x |
+| The same points, `-zg -r1 --cluster-distance=10 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 54.4 s, 1,318 MB | 3.57 s, 1,008 MB | 15.2x |
+| The same points, `-zg --cluster-densest-as-needed` | 59.8 s, 2,330 MB | 3.49 s, 1,127 MB | 17.1x |
+| The same points, `-zg -r1 --cluster-densest-as-needed --accumulate-attribute=value:sum` | 87.7 s, 3,443 MB | 7.11 s, 1,450 MB | 12.3x |
+| 17,522 roads at `-z14`, 122,725 tiles | 11.8 s, 327 MB | 0.71 s, 266 MB | 16.6x |
+| 85,186 census tracts at `-z12`, 312,073 tiles | 46.6 s, 566 MB | 2.98 s, 478 MB | 15.6x |
+| 85,186 census tracts, `-zg --coalesce-densest-as-needed` | 24.8 s, 554 MB | 2.01 s, 519 MB | 12.3x |
 
-On Linux, on a Lenovo Yoga Slim 7x with a Snapdragon X Elite (12 cores, 32 GB), running Arch Linux ARM:
+On Linux, on a Lenovo Yoga Slim 7x with a Snapdragon X Elite (12 cores, 32 GB), running Arch Linux ARM (measured on an earlier 0.2 release, before the macOS refresh above):
 
 | Benchmark | tippecanoe | manby | |
 | --- | --- | --- | --- |
@@ -93,7 +93,7 @@ tippecanoe spends most of its time waiting on itself rather than computing. It w
 
 ## Memory
 
-manby's peak memory is below tippecanoe's on the benchmarks. For inputs larger than memory, `--memory-budget` bounds it (default: half of the memory available at start, respecting Linux cgroup limits, capped at half of physical memory). Past the budget, the features and the tile data live in an unlinked temporary file in the `-t` directory, mapped into memory, laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. `bench/large.sh` tiles inputs several times larger than a 1 GB budget, once each:
+In default mode, manby's peak memory is below tippecanoe's on the macOS benchmarks, and was below tippecanoe's on the earlier Linux runs too. For inputs larger than memory, `--memory-budget` bounds it (default: half of the memory available at start, respecting Linux cgroup limits, capped at half of physical memory). Past the budget, the features and the tile data live in an unlinked temporary file in the `-t` directory, mapped into memory, laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. `bench/large.sh` tiles inputs several times larger than a 1 GB budget, once each:
 
 | Input | System | tippecanoe | manby, `--memory-budget=1G` |
 | --- | --- | --- | --- |
@@ -182,7 +182,7 @@ DESIGN.md describes the choices behind the tiles, and `make test-golden-mlt` che
 
 ## Fitting each tile on its own
 
-When a tile is too big, tippecanoe raises its threshold for dropping, coalescing or clustering until it fits, then makes the whole zoom level again with the highest threshold any tile needed. `--as-needed-per-tile` keeps each tile's own threshold instead. Only the tiles that are too big are thinned, so the others keep more, but neighboring tiles can be thinned differently, which can show at tile edges. On the census tracts, the tiles of z5 keep 67,163 tract polygons rather than 17,094, and the run is 1.2 times faster. The tiles are not tippecanoe's.
+When a tile is too big, tippecanoe raises its threshold for dropping, coalescing or clustering until it fits, then makes the whole zoom level again with the highest threshold any tile needed. With `--as-needed-per-tile`, each tile keeps the threshold it needed and no zoom level is made again; because the tiles are not tippecanoe's, manby also checks size limits on libdeflate bytes (unless `--compression=zlib`), pre-probes oversized tiles from a sample, and cleans coalesced polygons in one pass. Sparse tiles keep more features (68,220 tract polygons at z5 rather than 17,094 at `-zg`), density can shift at tile edges, and peak memory is higher than default mode (taking the census tracts from 2.01 s / 519 MB to 0.75 s / 633 MB, and 4 million points from 3.10 s / 1,128 MB to 1.46 s / 1,115 MB on a Mac).
 
 ## Clusters as MapLibre makes them
 

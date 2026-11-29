@@ -1,9 +1,9 @@
 ---
-title: Other formats
+title: Shapefile, GeoPackage and GDAL
 description: Tiling shapefiles and GeoPackage files directly, other formats from R and Python through GDAL, and OpenStreetMap, File Geodatabase and GML data converted to FlatGeobuf with GDAL's ogr2ogr, straight from their zip files.
 ---
 
-manby reads what tippecanoe reads, GeoJSON, FlatGeobuf, CSV and Geobuf, and also [GeoParquet and Arrow](../python/), shapefiles and GeoPackage. Convert other formats to FlatGeobuf first, which manby reads in parallel. The examples use GDAL's `ogr2ogr`, and other converters that write FlatGeobuf, such as DuckDB's spatial extension or terrio, work the same way.
+manby reads what tippecanoe reads, GeoJSON, FlatGeobuf, CSV and Geobuf, and also [GeoParquet and Arrow](../geoparquet/), shapefiles and GeoPackage. Convert other formats to FlatGeobuf first, which manby reads in parallel. The examples use GDAL's `ogr2ogr`, and other converters that write FlatGeobuf, such as DuckDB's spatial extension or terrio, work the same way.
 
 ## Shapefile
 

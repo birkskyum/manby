@@ -13,7 +13,7 @@ const github = 'https://github.com/birkskyum/manby';
 // The social card, made by og/render.sh; crawlers need its address in full.
 const card = new URL(`${base}/og.png`, Astro.site).href;
 const description =
-	'manby builds vector tilesets from geographic features. The same tiles as tippecanoe, eight to eighteen times faster, in less memory.';
+	'manby builds vector tilesets from geographic features. The same tiles as tippecanoe, eight to twenty times faster, in less memory.';
 const features = [
 	{
 		title: "tippecanoe's tiles",
@@ -25,7 +25,7 @@ const features = [
 	},
 	{
 		title: 'Less memory',
-		text: "On every benchmark manby's peak memory is below tippecanoe's, on macOS and on Linux, and less than half of it for the points on a Mac.",
+		text: "In default mode, manby's peak memory is below tippecanoe's on every macOS benchmark, and less than half of it for the points.",
 	},
 	{
 		title: 'Larger than memory',
@@ -78,7 +78,7 @@ const button = 'rounded-full px-5 py-2.5 text-sm font-semibold transition-colors
 		<meta name="description" content={description} />
 		<meta property="og:type" content="website" />
 		<meta property="og:site_name" content="manby" />
-		<meta property="og:title" content="manby, the same tiles as tippecanoe, 8 to 18 times faster" />
+		<meta property="og:title" content="manby, the same tiles as tippecanoe, 8 to 20 times faster" />
 		<meta property="og:description" content={description} />
 		<meta property="og:url" content={new URL(`${base}/`, Astro.site).href} />
 		<meta property="og:image" content={card} />
@@ -86,7 +86,7 @@ const button = 'rounded-full px-5 py-2.5 text-sm font-semibold transition-colors
 		<meta property="og:image:height" content="1260" />
 		<meta
 			property="og:image:alt"
-			content="manby, 8 to 18 times faster than tippecanoe. Same options, same tiles, less memory. Tiling 4 million points takes tippecanoe 61.4 seconds and manby 3.44."
+			content="manby, 8 to 20 times faster than tippecanoe. Same options, same tiles, less memory. Tiling 4 million points takes tippecanoe 61.4 seconds and manby 3.10."
 		/>
 		<meta name="twitter:card" content="summary_large_image" />
 		<meta name="twitter:image" content={card} />
@@ -140,8 +140,9 @@ const button = 'rounded-full px-5 py-2.5 text-sm font-semibold transition-colors
 						Vector tiles, fast
 					</h1>
 					<p class="mt-6 max-w-xl text-xl leading-snug text-pretty text-vp-text-2 md:text-2xl">
-						The same tiles as tippecanoe, eight to eighteen times faster, in less memory. From
-						GeoJSON, FlatGeobuf, CSV, Geobuf and GeoParquet, from DuckDB, and from Python and R.
+						The same tiles as tippecanoe, eight to twenty times faster, in less memory. From
+						GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet, GeoPackage and Shapefile, from DuckDB, and
+						from Python and R.
 					</p>
 					<div class="mt-8 flex flex-wrap gap-3">
 						<a

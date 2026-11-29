@@ -17,10 +17,14 @@ const max = Math.max(
 	...chart.rows.flatMap((r) => chart.programs.map((p) => r.values[p.key][at])),
 );
 const color = { manby: 'bg-vp-bar-manby', other: 'bg-vp-bar-other' };
-const value = (v: number) =>
-	chart.measure === 'time'
-		? `${v.toLocaleString('en', { maximumFractionDigits: 2 })} s`
-		: `${v.toLocaleString('en')} MB`;
+const fmtTime = (v: number) =>
+	v < 10
+		? `${v.toFixed(2)} s`
+		: v < 200
+			? `${v.toFixed(1)} s`
+			: `${Math.round(v).toLocaleString('en')} s`;
+const fmtMem = (v: number) => `${v.toLocaleString('en')} MB`;
+const value = (v: number) => (chart.measure === 'time' ? fmtTime(v) : fmtMem(v));
 const other = chart.programs.find((p) => p.key !== 'manby')!;
 const speedup = (values: Record<string, [number, number]>) =>
 	`${(values[other.key][0] / values.manby[0]).toFixed(1)}x`;
@@ -49,7 +53,7 @@ const speedup = (values: Record<string, [number, number]>) =>
 						{chart.programs.map((p) => (
 							<div
 								class="flex items-center gap-2"
-								title={`${p.label}, ${r.label}: ${value(r.values[p.key][0])}, ${value(r.values[p.key][1])}`}
+								title={`${p.label}, ${r.label}: ${fmtTime(r.values[p.key][0])}, ${fmtMem(r.values[p.key][1])}`}
 							>
 								<div
 									class:list={['h-3.5 rounded-r-[4px]', color[p.tone]]}

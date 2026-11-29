@@ -35,13 +35,13 @@ type Pair = { tippecanoe: Figures; manby: Figures };
 
 /** An Apple M5 Max with 18 cores and 128 GB. */
 export const macos: Record<Run, Pair> = {
-	points: { tippecanoe: [61.4, 2276], manby: [3.36, 927] },
-	'points-cluster': { tippecanoe: [54.4, 1318], manby: [3.6, 888] },
-	'cluster-densest': { tippecanoe: [59.8, 2330], manby: [3.78, 916] },
-	'cluster-r1-sum': { tippecanoe: [87.7, 3443], manby: [7.67, 1129] },
-	'roads-z14': { tippecanoe: [11.8, 327], manby: [0.73, 234] },
-	'tracts-z12': { tippecanoe: [46.6, 566], manby: [3.14, 446] },
-	tracts: { tippecanoe: [24.8, 554], manby: [1.99, 468] },
+	points: { tippecanoe: [61.4, 2276], manby: [3.1, 1128] },
+	'points-cluster': { tippecanoe: [54.4, 1318], manby: [3.57, 1008] },
+	'cluster-densest': { tippecanoe: [59.8, 2330], manby: [3.49, 1127] },
+	'cluster-r1-sum': { tippecanoe: [87.7, 3443], manby: [7.11, 1450] },
+	'roads-z14': { tippecanoe: [11.8, 327], manby: [0.71, 266] },
+	'tracts-z12': { tippecanoe: [46.6, 566], manby: [2.98, 478] },
+	tracts: { tippecanoe: [24.8, 554], manby: [2.01, 519] },
 };
 
 /** A Lenovo Yoga Slim 7x with a Snapdragon X Elite, 12 cores and 32 GB. */
@@ -63,12 +63,12 @@ export const larger: { name: string; system: string; tippecanoe: Figures; manby:
 	{ name: 'The tracts 20 times over', system: 'Linux', tippecanoe: [854, 3730], manby: [269, 1206] },
 ];
 
-/** On the Mac, tylertoo from its main branch (6c3cec4) reading GeoParquet. */
+/** On the Mac, manby (--as-needed-per-tile) compared with tylertoo 0.9.2 on Hilbert-sorted GeoParquet. */
 export const tylertoo: { name: string; tylertoo: Figures; manby: Figures }[] = [
-	{ name: 'Points to z6, dropping the densest as needed', tylertoo: [5.61, 1329], manby: [3.98, 913] },
-	{ name: 'Roads to z14, dropping the densest as needed', tylertoo: [1.85, 1447], manby: [0.89, 180] },
-	{ name: 'Tracts to z12', tylertoo: [3.39, 1420], manby: [4.07, 342] },
-	{ name: 'Tracts to z7, coalescing the densest as needed', tylertoo: [0.9, 1139], manby: [2.69, 377] },
+	{ name: 'Points to z6, dropping the densest as needed', tylertoo: [1.93, 1187], manby: [1.36, 1038] },
+	{ name: 'Roads to z14, dropping the densest as needed', tylertoo: [1.16, 710], manby: [0.62, 468] },
+	{ name: 'Tracts to z12', tylertoo: [1.74, 1343], manby: [1.7, 705] },
+	{ name: 'Tracts to z7, coalescing the densest as needed', tylertoo: [0.59, 1020], manby: [0.63, 700] },
 ];
 
 /** manby join against tile-join 2.82.0, medians of three runs. */
@@ -171,8 +171,8 @@ export const charts = {
 		title: 'Seconds to make each tileset, on macOS',
 		measure: 'time',
 		programs: [
-			{ key: 'manby', label: 'manby', tone: 'manby' },
-			{ key: 'tylertoo', label: 'tylertoo', tone: 'other' },
+			{ key: 'manby', label: 'manby (--as-needed-per-tile)', tone: 'manby' },
+			{ key: 'tylertoo', label: 'tylertoo 0.9.2', tone: 'other' },
 		],
 		rows: tylertooRows,
 	},
@@ -180,8 +180,8 @@ export const charts = {
 		title: 'Peak memory in MB, on macOS',
 		measure: 'memory',
 		programs: [
-			{ key: 'manby', label: 'manby', tone: 'manby' },
-			{ key: 'tylertoo', label: 'tylertoo', tone: 'other' },
+			{ key: 'manby', label: 'manby (--as-needed-per-tile)', tone: 'manby' },
+			{ key: 'tylertoo', label: 'tylertoo 0.9.2', tone: 'other' },
 		],
 		rows: tylertooRows,
 	},

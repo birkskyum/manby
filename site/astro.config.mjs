@@ -18,7 +18,7 @@ const card = [
 		tag: 'meta',
 		attrs: {
 			property: 'og:image:alt',
-			content: 'manby, 8 to 18 times faster than tippecanoe. Same options, same tiles, less memory. Tiling 4 million points takes tippecanoe 61.4 seconds and manby 3.44.',
+			content: 'manby, 8 to 20 times faster than tippecanoe. Same options, same tiles, less memory. Tiling 4 million points takes tippecanoe 61.4 seconds and manby 3.10.',
 		},
 	},
 	{ tag: 'meta', attrs: { name: 'twitter:image', content: `${site}${base}/og.png` } },
@@ -31,7 +31,7 @@ export default defineConfig({
 		starlight({
 			title: 'manby',
 			description:
-				'Builds vector tilesets from geographic features. The same tiles as tippecanoe, eight to eighteen times faster, in less memory.',
+				'Builds vector tilesets from geographic features. The same tiles as tippecanoe, eight to twenty times faster, in less memory.',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/birkskyum/manby' }],
 			head: card,
 			// global.css first: its @layer order has to come before any other
@@ -46,21 +46,37 @@ export default defineConfig({
 				{ label: 'Why manby?', slug: 'why' },
 				{ label: 'Getting started', slug: 'getting-started' },
 				{
-					label: 'Guides',
+					label: 'Tiling',
 					items: [
 						{ label: 'Inputs larger than memory', slug: 'guides/memory' },
-						{ label: 'Joining tilesets', slug: 'guides/join' },
-						{ label: 'Fitting each tile on its own', slug: 'guides/per-tile' },
 						{ label: 'Builds split across machines', slug: 'guides/shards' },
-						{ label: "tippecanoe's other programs", slug: 'guides/programs' },
-						{ label: 'MapLibre Tiles', slug: 'guides/mlt' },
-						{ label: 'GeoParquet, DuckDB and Python', slug: 'guides/python' },
-						{ label: 'From R', slug: 'guides/r' },
-						{ label: 'From Rust', slug: 'guides/rust' },
-						{ label: 'Looking at tilesets', slug: 'guides/serve' },
+						{ label: 'Fitting each tile on its own', slug: 'guides/per-tile' },
 						{ label: 'H3 hexagons and categories', slug: 'guides/h3' },
 						{ label: 'Clusters as MapLibre makes them', slug: 'guides/supercluster' },
-						{ label: 'Other formats', slug: 'guides/other-formats' },
+					],
+				},
+				{
+					label: 'Formats and storage',
+					items: [
+						{ label: 'GeoParquet, Arrow and object storage', slug: 'guides/geoparquet' },
+						{ label: 'Shapefile, GeoPackage and GDAL', slug: 'guides/other-formats' },
+						{ label: 'MapLibre Tiles', slug: 'guides/mlt' },
+					],
+				},
+				{
+					label: 'Tools',
+					items: [
+						{ label: 'Joining tilesets', slug: 'guides/join' },
+						{ label: "tippecanoe's other programs", slug: 'guides/programs' },
+						{ label: 'Looking at tilesets', slug: 'guides/serve' },
+					],
+				},
+				{
+					label: 'From code',
+					items: [
+						{ label: 'From Python', slug: 'guides/python' },
+						{ label: 'From R', slug: 'guides/r' },
+						{ label: 'From Rust', slug: 'guides/rust' },
 					],
 				},
 				{

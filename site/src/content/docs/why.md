@@ -19,7 +19,7 @@ description: What manby is for, how it compares with tippecanoe and the other wa
 | tippecanoe | C++ | GeoJSON, FlatGeobuf, CSV, Geobuf | Drops, coalesces or clusters features evenly across each zoom level until its tiles fit | In review |
 | <span class="whitespace-nowrap">tippecanoe-rs</span> | Rust | As tippecanoe | As tippecanoe, with its tiles | No |
 | manby | Rust, also from Python and R | As tippecanoe, [GeoParquet and Arrow](../guides/geoparquet/) (on disk or in object storage), GeoPackage, Shapefile, DuckDB queries and data frames, and [other formats by way of GDAL](../guides/other-formats/) | As tippecanoe, with its tiles, or [`--as-needed-per-tile`](../guides/per-tile/), or [H3 hexagons](../guides/h3/) below a base zoom | Yes |
-| tylertoo | Rust, also from Python | GeoParquet (best when Hilbert-sorted) | A size limit on each tile on its own, with its own thinning and simplification, plus GeoParquet `geo:overviews` | No |
+| tylertoo | Rust, also from Python | GeoParquet (best when Hilbert-sorted) | A size limit on each tile on its own, with its own thinning and simplification, plus GeoParquet `geo:overviews` | Yes |
 | planetiler | Java | OpenStreetMap, Shapefile, GeoPackage, GeoJSON, GeoParquet | A profile, in Java or YAML, decides what each zoom level keeps | Yes |
 | GDAL (ogr2ogr) | C++ | Almost any vector format | Each tile on its own, at a lower resolution past 500 kB, then only its largest features | No |
 | freestiler | Rust, from R and Python | Data frames, GeoParquet, DuckDB queries | A drop rate below a base zoom, clustering and coalescing, not fitted to a size limit | Experimental |
@@ -35,7 +35,7 @@ A line-by-line Rust port of tippecanoe, in [manby's repository](https://github.c
 
 ### tylertoo
 
-[tylertoo](https://github.com/geoparquet-io/tylertoo) and manby overlap on fast Rust tiling of GeoParquet (including remote object storage) into PMTiles, from the CLI or Python, with sharded builds across machines. They are built around different starting points:
+[tylertoo](https://github.com/geoparquet-io/tylertoo) and manby overlap on fast Rust tiling of GeoParquet (including remote object storage) into PMTiles (MVT or MapLibre Tiles), from the CLI or Python, with sharded builds across machines. They are built around different starting points:
 
 - **manby starts from tippecanoe.** It is a drop-in replacement for tippecanoe's options, output semantics, polygon cleaning and companion programs (`tile-join`, `tippecanoe-decode`, `tippecanoe-overzoom`). It reads GeoJSON, FlatGeobuf, CSV, Geobuf, GeoParquet (sorted or not), Arrow, GeoPackage, Shapefile, DuckDB queries and R `sf` data frames, and adds MapLibre Tiles, H3 hexagons, Supercluster and `--memory-budget`.
 - **tylertoo starts from GeoParquet.** It expects Hilbert-sorted GeoParquet for best performance, writes its own per-tile thinning and simplification rather than tippecanoe's tiles, and supports multi-resolution `geo:overviews` embedded in GeoParquet.

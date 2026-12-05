@@ -160,6 +160,7 @@ pub fn run(options: &Options) -> Result<Summary> {
     options::set_tippecanoe_globals(&o, plan.cluster_maxzoom);
 
     let mut topts = tile_options(&o, &plan, &store);
+    topts.release_geometry = true;
     let split = o.shard.map(|s| {
         let zoom = shard::pivot(&o, &plan);
         let ranges = shard::split(&store, &o, &plan, zoom, s.count);

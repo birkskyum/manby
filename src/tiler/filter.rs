@@ -106,6 +106,8 @@ pub fn prefilter_tile(
             unclipped_features: rt.unclipped_features,
             // tippecanoe's prefilter writer reads with a state of its own
             minzoom_feature_pending: false,
+            elided_tail: 0,
+            elided_dropping_by_rate: false,
             children: Vec::new(),
             skip_unless_dropping: rt.skip_unless_dropping,
             complexity: rt.complexity,
@@ -154,6 +156,7 @@ pub fn prefilter_tile(
             dropped: sf.dropped,
             geom_start,
             geom_len,
+            elided_before: 0,
         });
         if needs_gaps(ctx.o, z) {
             out.rt.gaps.push(sf.gap);
@@ -216,7 +219,7 @@ fn write_candidates(ctx: &Ctx<'_>, rt: &ReadTile, write_to: i32) {
                 store.feature_attrs(f)
             };
             for a in attrs {
-                if !ctx.value_null[a.value as usize] {
+                if !ctx.store.values.is_null(a.value) {
                     tmp_layer.tag(
                         &mut tmp_feature,
                         &store.keys[a.key as usize],

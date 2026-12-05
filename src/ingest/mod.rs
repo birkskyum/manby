@@ -2060,29 +2060,45 @@ type Merged = (Values, Vec<Buf<u32>>);
 
 /// Interns the entries of every chunk's table in one table, in parallel by
 /// shard. Returns the table and, for each chunk, its ids in the table.
-fn merge_tables(mut tables: Vec<Interner>) -> Merged {
+fn merge_tables(mut tables: Vec<Interner>, budget: u64, threads: usize) -> Merged {
     let grouped: Vec<(Buf<u32>, [usize; SHARDS + 1])> =
         tables.par_iter().map(|t| t.by_shard()).collect();
     tables.par_iter_mut().for_each(|t| t.stop_interning());
+    // Cap how many entries a single shard builds on the heap so concurrent
+    // threads stay well under `budget` while avoiding file-backed hash table
+    // doubling for large high-cardinality shards.
+    let per_shard_heap_bytes = (budget / (threads * 4).max(8) as u64).clamp(16 << 20, 128 << 20);
+    // ~36 bytes per unique entry while interning (hash table + hashes + types + ends + bytes)
+    let on_heap_entries = (per_shard_heap_bytes / 36) as usize;
     // each shard's table, its ids for the chunks' entries in chunk order,
     // and where each chunk's start in them
     let shards: Vec<(Interner, Buf<u32>, Vec<usize>)> = (0..SHARDS)
         .into_par_iter()
         .map(|s| {
             let mut table = Interner::default();
-            let total = grouped.iter().map(|(_, st)| st[s + 1] - st[s]).sum();
+            let total: usize = grouped.iter().map(|(_, st)| st[s + 1] - st[s]).sum();
             let mut ids = Buf::with_capacity(total);
             let mut starts = Vec::with_capacity(tables.len() + 1);
             let mut fill = || {
+                // Pre-size conservatively (entries across chunks deduplicate)
+                // to avoid repeated doublings when a shard is huge.
+                if total > (1 << 16) {
+                    table.reserve((total / 2).min(on_heap_entries));
+                }
+                let mut seen = 0usize;
                 for (t, (list, st)) in tables.iter().zip(&grouped) {
                     starts.push(ids.len());
                     for &local in &list[st[s]..st[s + 1]] {
                         let (ty, b) = t.get(local);
                         ids.push(table.intern(ty, b));
+                        seen += 1;
+                        if seen.is_multiple_of(1 << 16) {
+                            crate::buf::relieve();
+                        }
                     }
                 }
             };
-            if total <= (1 << 18) {
+            if total <= on_heap_entries {
                 crate::buf::on_heap(&mut fill);
             } else {
                 fill();
@@ -2100,9 +2116,13 @@ fn merge_tables(mut tables: Vec<Interner>) -> Merged {
 
     let mut base = Vec::with_capacity(SHARDS);
     let mut n = 0u32;
-    for (t, _, _) in &shards {
+    let mut shard_tables = Vec::with_capacity(SHARDS);
+    let mut shard_ids = Vec::with_capacity(SHARDS);
+    for (t, ids, starts) in shards {
         base.push(n);
         n += t.len() as u32;
+        shard_tables.push(t);
+        shard_ids.push((ids, starts));
     }
 
     let remap: Vec<Buf<u32>> = tables
@@ -2112,24 +2132,26 @@ fn merge_tables(mut tables: Vec<Interner>) -> Merged {
             let mut m = Buf::new();
             m.resize(t.len(), 0u32);
             let (list, st) = &grouped[c];
-            for (s, (_, ids, starts)) in shards.iter().enumerate() {
+            for (s, (ids, starts)) in shard_ids.iter().enumerate() {
                 let local = &list[st[s]..st[s + 1]];
                 for (&l, &id) in local.iter().zip(&ids[starts[c]..starts[c + 1]]) {
                     m[l as usize] = base[s] + id;
                 }
             }
+            crate::buf::relieve();
             m
         })
         .collect();
 
+    // Free per-shard id maps, shard groupings, and chunk tables before
+    // allocating the merged `Values` buffer.
+    drop(shard_ids);
     drop(grouped);
     drop(tables);
-    let mut values = Values::with_capacity(
-        n as usize,
-        shards.iter().map(|(t, _, _)| t.bytes.len()).sum(),
-    );
-    for (t, _, _) in shards {
-        values.append(&t.types, &t.ends, &t.bytes);
+    let mut values =
+        Values::with_capacity(n as usize, shard_tables.iter().map(|t| t.bytes.len()).sum());
+    for t in shard_tables {
+        values.append_ends(&t.types, &t.ends, &t.bytes);
         crate::buf::relieve();
     }
 
@@ -2294,8 +2316,10 @@ fn merge(
         }
     }
 
-    let (keys, key_remap) = merge_tables(chunk_keys);
-    let (values, value_remap) = merge_tables(chunk_values);
+    let budget = options.memory_budget();
+    let threads = options.thread_count();
+    let (keys, key_remap) = merge_tables(chunk_keys, budget, threads);
+    let (values, value_remap) = merge_tables(chunk_values, budget, threads);
 
     let mut geom_off = Vec::with_capacity(chunks.len());
     let mut attr_off = Vec::with_capacity(chunks.len());

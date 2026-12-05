@@ -41,8 +41,10 @@ pub struct Config<'o> {
     pub uses_gamma: bool,
     /// Whether tippecanoe keeps the index in the serialized feature.
     pub keep_index: bool,
-    /// Whether tippecanoe calculates the extent.
-    pub want_extent: bool,
+    /// Whether any later phase reads `FeatureStore::extents`. `-zg` alone only
+    /// needs polygon areas for `area_terms`, so keeping `extents` empty avoids
+    /// an 8 B/feature column and keeps `sort_features` on its in-place path.
+    pub store_extent: bool,
     pub set_attributes: Vec<(String, SerialVal)>,
 }
 
@@ -80,10 +82,11 @@ impl<'o> Config<'o> {
                 || o.retain_points_multiplier > 1
                 || o.preserve_multiplier_density_threshold > 0
                 || o.cluster_distance != 0,
-            want_extent: a(A_DROP_SMALLEST_AS_NEEDED)
+            store_extent: a(A_DROP_SMALLEST_AS_NEEDED)
                 || a(A_COALESCE_SMALLEST_AS_NEEDED)
                 || o.order_by_size
-                || o.guess_maxzoom,
+                || o.drop_by_attribute_as_needed_attribute == tippecanoe::globals::ORDER_BY_SIZE
+                || (o.guess_maxzoom && (o.prefilter.is_some() || a(A_VARIABLE_DEPTH_PYRAMID))),
             set_attributes: o
                 .set_attributes
                 .iter()
@@ -397,7 +400,7 @@ pub fn serialize_feature(
     }
 
     let mut extent: f64 = 0.0;
-    if cfg.want_extent {
+    if cfg.store_extent || (cfg.want_dist && t == VT_POLYGON) {
         if t == VT_POLYGON {
             let mut i = 0;
             while i < scaled_geometry.len() {
@@ -412,7 +415,7 @@ pub fn serialize_feature(
                 }
                 i += 1;
             }
-        } else if t == VT_LINE {
+        } else if cfg.store_extent && t == VT_LINE {
             let mut dist: f64 = 0.0;
             for i in 1..scaled_geometry.len() {
                 if scaled_geometry[i].op == VT_LINETO {
@@ -430,7 +433,9 @@ pub fn serialize_feature(
 
     // Clamp before converting, since converting a double that is out of range
     // for a long long is undefined.
-    let sf_extent: i64 = if extent >= i64::MIN as f64 && extent < i64::MAX as f64 {
+    let sf_extent: i64 = if !cfg.store_extent {
+        0
+    } else if extent >= i64::MIN as f64 && extent < i64::MAX as f64 {
         extent as i64
     } else if extent < 0.0 {
         i64::MIN
@@ -756,7 +761,9 @@ pub fn serialize_feature(
     });
     let i = chunk.features.len() - 1;
     crate::store::set_sparse(&mut chunk.ids, i, if has_id { id } else { 0 });
-    crate::store::set_sparse(&mut chunk.extents, i, sf_extent);
+    if cfg.store_extent {
+        crate::store::set_sparse(&mut chunk.extents, i, sf_extent);
+    }
     crate::store::set_sparse(&mut chunk.label_points, i, label_point);
 
     true

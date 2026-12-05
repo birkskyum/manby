@@ -1540,6 +1540,7 @@ dependencies = [
  "libc",
  "libdeflater",
  "libz-sys",
+ "lz4_flex",
  "manby-wagyu",
  "memmap2",
  "mimalloc",

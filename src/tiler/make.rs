@@ -270,7 +270,7 @@ impl<'a> Attrs<'a> {
     }
 
     fn live(&self, a: &Attr) -> bool {
-        !self.ctx.value_null[a.value as usize]
+        !self.ctx.store.values.is_null(a.value)
     }
 
     fn key(&self, a: &Attr) -> &'a str {
@@ -1145,7 +1145,20 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
         let mut next_mid_probe_kept: u64 = 4096;
 
         let mut scratch = DrawVec::new();
+        let mut orig_seq = 0usize;
+        let mut layer0_has_point = false;
         for (seq, c) in rt.cands.iter().enumerate() {
+            if c.elided_before > 0 {
+                orig_seq += c.elided_before as usize;
+                if layer0_has_point {
+                    strategy.dropped_by_rate += c.elided_before as usize;
+                } else {
+                    skipped += u64::from(c.elided_before);
+                }
+                can_stop_early = false;
+            }
+            let sample_seq = orig_seq;
+            orig_seq += 1;
             struct LazyGeom<'a> {
                 rt: &'a ReadTile,
                 c: &'a super::read::Cand,
@@ -1366,7 +1379,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 } else if o.a(A_DROP_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
                     if !o.as_needed_per_tile {
-                        add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                        add_sample_to(&mut gaps, gap, &mut gaps_increment, sample_seq);
                     }
                     if gap < mingap && drop_unless_multiplier!() {
                         continue;
@@ -1374,7 +1387,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 } else if z <= cluster_maxzoom && o.a(A_CLUSTER_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
                     if !o.as_needed_per_tile {
-                        add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                        add_sample_to(&mut gaps, gap, &mut gaps_increment, sample_seq);
                     }
                     if gap < mingap
                         && let Some(w) =
@@ -1386,7 +1399,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 } else if o.a(A_COALESCE_DENSEST_AS_NEEDED) {
                     let gap = rt.gap(seq);
                     if !o.as_needed_per_tile {
-                        add_sample_to(&mut gaps, gap, &mut gaps_increment, seq);
+                        add_sample_to(&mut gaps, gap, &mut gaps_increment, sample_seq);
                     }
                     if gap < mingap
                         && let Some(w) =
@@ -1397,7 +1410,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                 } else if o.a(A_DROP_SMALLEST_AS_NEEDED) {
                     if !o.as_needed_per_tile {
-                        add_sample_to(&mut extents, extent, &mut extents_increment, seq);
+                        add_sample_to(&mut extents, extent, &mut extents_increment, sample_seq);
                     }
                     if minextent != 0
                         && extent as f64 + coalesced_area <= minextent as f64
@@ -1407,7 +1420,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
                 } else if o.a(A_COALESCE_SMALLEST_AS_NEEDED) {
                     if !o.as_needed_per_tile {
-                        add_sample_to(&mut extents, extent, &mut extents_increment, seq);
+                        add_sample_to(&mut extents, extent, &mut extents_increment, sample_seq);
                     }
                     if minextent != 0
                         && extent as f64 + coalesced_area <= minextent as f64
@@ -1423,7 +1436,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                             &mut drop_sequences,
                             drop_sequence,
                             &mut drop_sequences_increment,
-                            seq,
+                            sample_seq,
                         );
                     }
                     if mindrop_sequence != 0
@@ -1438,7 +1451,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                             &mut drop_sequences,
                             drop_sequence,
                             &mut drop_sequences_increment,
-                            seq,
+                            sample_seq,
                         );
                     }
                     if mindrop_sequence != 0
@@ -1495,7 +1508,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                                 &mut attribute_values,
                                 attr_numeric,
                                 &mut attribute_values_increment,
-                                seq,
+                                sample_seq,
                             );
                         }
                         let should_drop = if drop_by_attribute_descending {
@@ -1646,6 +1659,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     // Keep one empty stub per geometry type so
                     // `find_feature_to_accumulate_onto` keeps matching drops.
                     if !layer.features.iter().any(|existing| existing.t == t) {
+                        if f.layer == 0 && t as i32 == VT_POINT {
+                            layer0_has_point = true;
+                        }
                         layer.features.push(TF {
                             cand: seq as u32,
                             fi: c.fi,
@@ -1722,6 +1738,9 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                     }
 
                     unsimplified_geometry_size += tf.geometry.len() * 16;
+                    if f.layer == 0 && t as i32 == VT_POINT {
+                        layer0_has_point = true;
+                    }
                     layer.features.push(tf);
 
                     let mid_limit = if can_mid_probe && !any_coalesced {
@@ -1798,9 +1817,19 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
             coalesced_area = 0.0;
         }
 
+        if rt.elided_tail > 0 {
+            if layer0_has_point {
+                strategy.dropped_by_rate += rt.elided_tail as usize;
+            } else {
+                skipped += rt.elided_tail;
+            }
+            can_stop_early = false;
+        }
+
         let trace_loop = trace_start.elapsed().as_secs_f64();
         if first_time {
-            res.children_must_go_on = dropping_by_rate || rt.minzoom_feature_pending;
+            res.children_must_go_on =
+                dropping_by_rate || rt.elided_dropping_by_rate || rt.minzoom_feature_pending;
             first_time = false;
         }
         let mut adjusted_max_tile_size = max_tile_size;

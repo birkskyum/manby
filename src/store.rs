@@ -4,11 +4,13 @@
 //! files. Geometry and attributes live in shared arrays that the records point
 //! into, so sorting moves only the fixed-size records.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::{RwLock, RwLockReadGuard};
 
 use rayon::prelude::*;
 
-use crate::buf::Buf;
+use crate::buf::{Buf, FileBufWriter};
 
 use tippecanoe::geometry::{Draw, DrawVec, VT_LINETO, VT_MOVETO};
 use tippecanoe::mbtiles::LayermapEntry;
@@ -205,10 +207,63 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Chunked<T> {
 /// codes are `zigzag(dx) << 2 | k`, where `k` is 0 for a move, 1 for a
 /// line, and 2 for any other op, which follows as a byte without
 /// coordinates; `zigzag(dy)` follows a move or line.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct Geometry {
-    bytes: Chunked<u8>,
+    bytes: RwLock<Chunked<u8>>,
     vertices: u64,
+}
+
+impl Clone for Geometry {
+    fn clone(&self) -> Self {
+        Geometry {
+            bytes: RwLock::new(self.bytes.read().unwrap().clone()),
+            vertices: self.vertices,
+        }
+    }
+}
+
+impl std::fmt::Debug for Geometry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Geometry")
+            .field("bytes", &*self.bytes.read().unwrap())
+            .field("vertices", &self.vertices)
+            .finish()
+    }
+}
+
+/// Read lock over `Geometry`'s backing chunks so the root tile can decode
+/// millions of features without re-acquiring the lock per feature.
+pub struct GeometryGuard<'a> {
+    bytes: RwLockReadGuard<'a, Chunked<u8>>,
+}
+
+impl GeometryGuard<'_> {
+    /// The bytes of the `n` vertices from byte `start`.
+    fn raw(&self, start: u64, n: u32) -> &[u8] {
+        if n == 0 {
+            return &[];
+        }
+        let (p, off) = self.bytes.locate(start as usize);
+        let data = &self.bytes.parts[p][off..];
+        let mut pos = 0;
+        for _ in 0..n {
+            if get_varint(data, &mut pos) & 3 == 2 {
+                pos += 1;
+            } else {
+                get_varint(data, &mut pos);
+            }
+        }
+        &data[..pos]
+    }
+
+    /// Appends `n` vertices from byte `start` to `out`, in world coordinates.
+    pub fn decode(&self, start: u64, n: u32, geometry_scale: i32, out: &mut DrawVec) {
+        if n == 0 {
+            return;
+        }
+        let (p, off) = self.bytes.locate(start as usize);
+        Geometry::decode_from(&self.bytes.parts[p][off..], n, geometry_scale, out);
+    }
 }
 
 /// Where bytes can be appended.
@@ -268,22 +323,17 @@ fn unzigzag(v: u64) -> i64 {
 }
 
 impl Geometry {
-    /// The bytes of the `n` vertices from byte `start`.
-    fn raw(&self, start: u64, n: u32) -> &[u8] {
-        if n == 0 {
-            return &[];
+    /// Acquires a read guard over the backing geometry chunks.
+    pub fn read(&self) -> GeometryGuard<'_> {
+        GeometryGuard {
+            bytes: self.bytes.read().unwrap(),
         }
-        let (p, off) = self.bytes.locate(start as usize);
-        let data = &self.bytes.parts[p][off..];
-        let mut pos = 0;
-        for _ in 0..n {
-            if get_varint(data, &mut pos) & 3 == 2 {
-                pos += 1;
-            } else {
-                get_varint(data, &mut pos);
-            }
-        }
-        &data[..pos]
+    }
+
+    /// Drops all stored geometry buffers once the root tile has finished
+    /// copying every feature into the next zoom's child inputs.
+    pub fn clear(&self) {
+        *self.bytes.write().unwrap() = Chunked::default();
     }
 
     /// Appends a feature's geometry, its coordinates already divided by the
@@ -306,17 +356,17 @@ impl Geometry {
 
     /// Appends the geometry that one reader wrote, with `vertices` vertices.
     pub fn append(&mut self, part: impl Into<Buf<u8>>, vertices: u64) {
-        self.bytes.append(part);
+        self.bytes.get_mut().unwrap().append(part);
         self.vertices += vertices;
     }
 
     /// The bytes so far, where the next feature's geometry starts.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.bytes.read().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.bytes.read().unwrap().is_empty()
     }
 
     /// The number of vertices.
@@ -329,8 +379,7 @@ impl Geometry {
         if n == 0 {
             return;
         }
-        let (p, off) = self.bytes.locate(start as usize);
-        Geometry::decode_from(&self.bytes.parts[p][off..], n, geometry_scale, out);
+        self.read().decode(start, n, geometry_scale, out);
     }
 
     /// Appends the `n` vertices that `encode` wrote at the start of `data` to
@@ -399,6 +448,10 @@ pub(crate) struct Ends {
 }
 
 impl Ends {
+    pub(crate) fn len(&self) -> usize {
+        self.low.len()
+    }
+
     pub(crate) fn get(&self, i: usize) -> u64 {
         let hi = if self.wraps.is_empty() {
             0
@@ -417,6 +470,10 @@ impl Ends {
 
     pub(crate) fn reserve(&mut self, n: usize) {
         self.low.reserve(n);
+    }
+
+    pub(crate) fn settle(&mut self) {
+        self.low.settle();
     }
 }
 
@@ -452,12 +509,32 @@ impl Values {
         self.bytes.extend_from_slice(bytes);
     }
 
+    /// Appends values whose ends are already packed in an [`Ends`] table.
+    pub(crate) fn append_ends(&mut self, types: &[i8], ends: &Ends, bytes: &[u8]) {
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
+        let base = self.bytes.len() as u64;
+        self.types.extend_from_slice(types);
+        for i in 0..ends.len() {
+            self.ends.push(base + ends.get(i));
+        }
+        self.bytes.extend_from_slice(bytes);
+    }
+
     pub fn len(&self) -> usize {
         self.types.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
+    }
+
+    pub fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub fn is_null(&self, i: u32) -> bool {
+        self.types[i as usize] as i32 == tippecanoe::mvt::MVT_NULL
     }
 
     pub fn get(&self, i: u32) -> Value<'_> {
@@ -604,20 +681,294 @@ impl FeatureStore {
     }
 
     /// Sorts the features by index and sequence, which makes every key
-    /// distinct, and their extents and label points with them.
+    /// distinct, and their ids, extents and label points with them.
     pub fn sort_features(&mut self) {
-        if self.ids.is_empty() && self.extents.is_empty() && self.label_points.is_empty() {
-            self.features.par_sort_unstable_by_key(|f| (f.ix, f.seq));
+        let n = self.features.len();
+        if n <= 1 {
             return;
         }
+        let has_ids = !self.ids.is_empty();
+        let has_ext = !self.extents.is_empty();
+        let has_lp = !self.label_points.is_empty();
+        if !has_ids && !has_ext && !has_lp {
+            sort_buf_by_key(&mut self.features, |f| (f.ix, f.seq));
+            return;
+        }
+        if self.features.in_file()
+            || self.ids.in_file()
+            || self.extents.in_file()
+            || self.label_points.in_file()
+        {
+            self.sort_features_external(has_ids, has_ext, has_lp);
+            return;
+        }
+
+        let mut keys: Buf<(u64, u64, u32)> = crate::buf::on_heap(|| Buf::with_capacity(n));
+        for (i, f) in self.features.iter().enumerate() {
+            keys.push((f.ix, f.seq, i as u32));
+            if i % (1 << 16) == 0 {
+                crate::buf::relieve();
+            }
+        }
+        keys.par_sort_unstable();
+        let mut order: Buf<u32> = crate::buf::on_heap(|| Buf::with_capacity(n));
+        for (i, &(_, _, orig)) in keys.iter().enumerate() {
+            order.push(orig);
+            if i % (1 << 16) == 0 {
+                crate::buf::relieve();
+            }
+        }
+        drop(keys);
+
+        if has_ids {
+            self.ids.resize(n, 0);
+        }
+        if has_ext {
+            self.extents.resize(n, 0);
+        }
+        if has_lp {
+            self.label_points.resize(n, 0);
+        }
+
+        // Permute `features` and any populated sparse columns in place by
+        // following permutation cycles, avoiding a 2x copy of `features`.
+        let mut visited: Vec<u64> = vec![0u64; n.div_ceil(64)];
+        let mut moved = 0usize;
+        for start in 0..n {
+            if (visited[start >> 6] >> (start & 63)) & 1 != 0 {
+                continue;
+            }
+            if order[start] as usize == start {
+                visited[start >> 6] |= 1u64 << (start & 63);
+                continue;
+            }
+            let tmp_f = self.features[start];
+            let tmp_id = has_ids.then(|| self.ids[start]);
+            let tmp_ext = has_ext.then(|| self.extents[start]);
+            let tmp_lp = has_lp.then(|| self.label_points[start]);
+            let mut cur = start;
+            loop {
+                visited[cur >> 6] |= 1u64 << (cur & 63);
+                moved += 1;
+                if moved.is_multiple_of(1 << 16) {
+                    crate::buf::relieve();
+                }
+                let next = order[cur] as usize;
+                if next == start {
+                    self.features[cur] = tmp_f;
+                    if let Some(v) = tmp_id {
+                        self.ids[cur] = v;
+                    }
+                    if let Some(v) = tmp_ext {
+                        self.extents[cur] = v;
+                    }
+                    if let Some(v) = tmp_lp {
+                        self.label_points[cur] = v;
+                    }
+                    break;
+                }
+                self.features[cur] = self.features[next];
+                if has_ids {
+                    self.ids[cur] = self.ids[next];
+                }
+                if has_ext {
+                    self.extents[cur] = self.extents[next];
+                }
+                if has_lp {
+                    self.label_points[cur] = self.label_points[next];
+                }
+                cur = next;
+            }
+        }
+    }
+
+    /// Chunked RAM sort + sequential K-way merge into `FileBufWriter` when
+    /// `features` or its sparse columns are file-backed, avoiding random
+    /// `MAP_SHARED` writes.
+    fn sort_features_external(&mut self, has_ids: bool, has_ext: bool, has_lp: bool) {
+        #[derive(Clone, Copy)]
+        struct Row {
+            f: Feature,
+            id: u64,
+            ext: i64,
+            lp: u64,
+        }
+
         let n = self.features.len();
-        let mut order: Buf<u32> = (0..n as u32).collect();
-        let features = &self.features;
-        order.par_sort_unstable_by_key(|&i| (features[i as usize].ix, features[i as usize].seq));
-        self.features = order.iter().map(|&i| features[i as usize]).collect();
-        permute(&mut self.ids, &order);
-        permute(&mut self.extents, &order);
-        permute(&mut self.label_points, &order);
+        let row_size = std::mem::size_of::<Row>();
+        let budget = crate::buf::budget();
+        let run_bytes = if budget == u64::MAX {
+            256 << 20
+        } else {
+            (budget / 4).clamp(32 << 20, 256 << 20)
+        };
+        let run_len = (run_bytes as usize / row_size).max(1);
+
+        let mut runs: Vec<Buf<Row>> = Vec::with_capacity(n.div_ceil(run_len));
+        for start in (0..n).step_by(run_len) {
+            let end = (start + run_len).min(n);
+            let mut v = Vec::with_capacity(end - start);
+            for i in start..end {
+                v.push(Row {
+                    f: self.features[i],
+                    id: if has_ids { self.id(i) } else { 0 },
+                    ext: if has_ext { self.extent(i) } else { 0 },
+                    lp: if has_lp { self.label_point(i) } else { 0 },
+                });
+            }
+            v.par_sort_unstable_by_key(|r| (r.f.ix, r.f.seq));
+            if start == 0 && end == n {
+                self.features = Buf::new();
+                self.ids = Buf::new();
+                self.extents = Buf::new();
+                self.label_points = Buf::new();
+                let mut wf = FileBufWriter::<Feature>::new(n);
+                let mut wi = has_ids.then(|| FileBufWriter::<u64>::new(n));
+                let mut we = has_ext.then(|| FileBufWriter::<i64>::new(n));
+                let mut wl = has_lp.then(|| FileBufWriter::<u64>::new(n));
+                let chunk_len = ((4 << 20) / row_size).max(1024).min(n);
+                let mut cf = Vec::with_capacity(chunk_len);
+                let mut ci = Vec::with_capacity(if has_ids { chunk_len } else { 0 });
+                let mut ce = Vec::with_capacity(if has_ext { chunk_len } else { 0 });
+                let mut cl = Vec::with_capacity(if has_lp { chunk_len } else { 0 });
+                for (pos, slice) in v.chunks(chunk_len).enumerate() {
+                    let at = pos * chunk_len;
+                    cf.clear();
+                    ci.clear();
+                    ce.clear();
+                    cl.clear();
+                    for r in slice {
+                        cf.push(r.f);
+                        if has_ids {
+                            ci.push(r.id);
+                        }
+                        if has_ext {
+                            ce.push(r.ext);
+                        }
+                        if has_lp {
+                            cl.push(r.lp);
+                        }
+                    }
+                    wf.write_at(at, &cf);
+                    if let Some(w) = wi.as_mut() {
+                        w.write_at(at, &ci);
+                    }
+                    if let Some(w) = we.as_mut() {
+                        w.write_at(at, &ce);
+                    }
+                    if let Some(w) = wl.as_mut() {
+                        w.write_at(at, &cl);
+                    }
+                }
+                drop(v);
+                // SAFETY: every element `0..n` was written sequentially.
+                unsafe {
+                    self.features = wf.finish();
+                    if let Some(w) = wi {
+                        self.ids = w.finish();
+                    }
+                    if let Some(w) = we {
+                        self.extents = w.finish();
+                    }
+                    if let Some(w) = wl {
+                        self.label_points = w.finish();
+                    }
+                }
+                return;
+            }
+            let mut r = Buf::from(v);
+            r.settle();
+            runs.push(r);
+            crate::buf::relieve();
+        }
+        self.features = Buf::new();
+        self.ids = Buf::new();
+        self.extents = Buf::new();
+        self.label_points = Buf::new();
+
+        let mut pos = vec![0usize; runs.len()];
+        let mut heap: BinaryHeap<Reverse<((u64, u64), usize)>> =
+            BinaryHeap::with_capacity(runs.len());
+        for (r, run) in runs.iter().enumerate() {
+            if !run.is_empty() {
+                heap.push(Reverse(((run[0].f.ix, run[0].f.seq), r)));
+            }
+        }
+        let chunk_len = ((4 << 20) / row_size).max(1024).min(n);
+        let mut cf = Vec::with_capacity(chunk_len);
+        let mut ci = Vec::with_capacity(if has_ids { chunk_len } else { 0 });
+        let mut ce = Vec::with_capacity(if has_ext { chunk_len } else { 0 });
+        let mut cl = Vec::with_capacity(if has_lp { chunk_len } else { 0 });
+        let mut wf = FileBufWriter::<Feature>::new(n);
+        let mut wi = has_ids.then(|| FileBufWriter::<u64>::new(n));
+        let mut we = has_ext.then(|| FileBufWriter::<i64>::new(n));
+        let mut wl = has_lp.then(|| FileBufWriter::<u64>::new(n));
+        let mut written = 0usize;
+        while let Some(Reverse((_, r))) = heap.pop() {
+            let idx = pos[r];
+            let row = runs[r][idx];
+            cf.push(row.f);
+            if has_ids {
+                ci.push(row.id);
+            }
+            if has_ext {
+                ce.push(row.ext);
+            }
+            if has_lp {
+                cl.push(row.lp);
+            }
+            pos[r] = idx + 1;
+            if pos[r] < runs[r].len() {
+                let next = runs[r][pos[r]];
+                heap.push(Reverse(((next.f.ix, next.f.seq), r)));
+            }
+            if cf.len() == chunk_len {
+                wf.write_at(written, &cf);
+                if let Some(w) = wi.as_mut() {
+                    w.write_at(written, &ci);
+                }
+                if let Some(w) = we.as_mut() {
+                    w.write_at(written, &ce);
+                }
+                if let Some(w) = wl.as_mut() {
+                    w.write_at(written, &cl);
+                }
+                written += cf.len();
+                cf.clear();
+                ci.clear();
+                ce.clear();
+                cl.clear();
+                crate::buf::relieve();
+            }
+        }
+        if !cf.is_empty() {
+            wf.write_at(written, &cf);
+            if let Some(w) = wi.as_mut() {
+                w.write_at(written, &ci);
+            }
+            if let Some(w) = we.as_mut() {
+                w.write_at(written, &ce);
+            }
+            if let Some(w) = wl.as_mut() {
+                w.write_at(written, &cl);
+            }
+            written += cf.len();
+        }
+        debug_assert_eq!(written, n);
+        drop(runs);
+        // SAFETY: every element `0..n` was written sequentially.
+        unsafe {
+            self.features = wf.finish();
+            if let Some(w) = wi {
+                self.ids = w.finish();
+            }
+            if let Some(w) = we {
+                self.extents = w.finish();
+            }
+            if let Some(w) = wl {
+                self.label_points = w.finish();
+            }
+        }
     }
 
     /// The feature's geometry, in world coordinates, as `decode_geometry`
@@ -669,38 +1020,95 @@ impl FeatureStore {
 
     /// Lays the geometry and attributes out in the order of the features,
     /// so that going through the features in order goes through them in
-    /// order too, rather than in the order they were read. The copying goes
-    /// forward through the old layout once per bucket of features, so that
-    /// what it touches at random is one bucket's part of the new layout,
-    /// which `bucket_bytes` bounds.
+    /// order too, rather than in the order they were read. When the output
+    /// goes to the pager file, each bucket is scattered in bounded heap RAM
+    /// and written sequentially via `pwrite`, avoiding concurrent random
+    /// `MAP_SHARED` `page_mkwrite` storms and `RssFile` bloat.
     pub fn lay_out_in_order(&mut self, bucket_bytes: u64) {
         let n = self.features.len();
         if n == 0 {
             return;
         }
+        let stage_budget = bucket_bytes.clamp(32 << 20, 256 << 20);
         // where each feature was, in the order it was read
-        let mut order: Buf<(u64, u64, u32, u32)> = Buf::with_capacity(n);
-        for (i, f) in self.features.iter().enumerate() {
-            order.push((f.geom_start, f.attr_start, f.geom_len, i as u32));
-            if i % (1 << 16) == 0 {
-                crate::buf::relieve();
+        let order_bytes = (n * std::mem::size_of::<(u64, u64, u32, u32)>()) as u64;
+        let mut order: Buf<(u64, u64, u32, u32)> = if order_bytes <= stage_budget {
+            let mut b = crate::buf::on_heap(|| Buf::with_capacity(n));
+            for (i, f) in self.features.iter().enumerate() {
+                b.push((f.geom_start, f.attr_start, f.geom_len, i as u32));
+                if i % (1 << 16) == 0 {
+                    crate::buf::relieve();
+                }
             }
-        }
-        order.par_sort_unstable();
+            b
+        } else {
+            let mut w = FileBufWriter::<(u64, u64, u32, u32)>::new(n);
+            let chunk_len = ((4 << 20) / std::mem::size_of::<(u64, u64, u32, u32)>()).max(1024);
+            let mut buf = Vec::with_capacity(chunk_len);
+            let mut written = 0usize;
+            for (i, f) in self.features.iter().enumerate() {
+                buf.push((f.geom_start, f.attr_start, f.geom_len, i as u32));
+                if buf.len() == chunk_len {
+                    w.write_at(written, &buf);
+                    written += buf.len();
+                    buf.clear();
+                    crate::buf::relieve();
+                }
+            }
+            if !buf.is_empty() {
+                w.write_at(written, &buf);
+            }
+            // SAFETY: all `n` entries were written sequentially.
+            unsafe { w.finish() }
+        };
+        sort_buf_by_key(&mut order, |x| *x);
 
-        let geometry = &self.geometry;
-        let mut lens: Buf<u32> = Buf::with_capacity(n);
-        lens.resize(n, 0);
-        let out = Shared(lens.as_mut_ptr());
-        order.par_chunks(1 << 12).for_each(|block| {
-            let out = &out;
-            for &(g, _, vertices, i) in block {
-                let len = geometry.raw(g, vertices).len() as u32;
-                // SAFETY: each index is in order once.
-                unsafe { *out.0.add(i as usize) = len };
+        let lens: Buf<u32> = {
+            let geometry = self.geometry.read();
+            let lens_bytes = (n * std::mem::size_of::<u32>()) as u64;
+            if lens_bytes <= stage_budget {
+                let mut b: Buf<u32> = crate::buf::on_heap(|| {
+                    let mut v = Buf::with_capacity(n);
+                    v.resize(n, 0);
+                    v
+                });
+                let out = Shared(b.as_mut_ptr());
+                order.par_chunks(1 << 12).for_each(|block| {
+                    let out = &out;
+                    for &(g, _, vertices, i) in block {
+                        let len = geometry.raw(g, vertices).len() as u32;
+                        // SAFETY: each index is in order once.
+                        unsafe { *out.0.add(i as usize) = len };
+                    }
+                    crate::buf::relieve();
+                });
+                b
+            } else {
+                let mut w = FileBufWriter::<u32>::new(n);
+                let bucket_n = (stage_budget as usize / std::mem::size_of::<u32>()).max(1);
+                for lo in (0..n).step_by(bucket_n) {
+                    let hi = (lo + bucket_n).min(n);
+                    let mut stage = vec![0u32; hi - lo];
+                    let out = Shared(stage.as_mut_ptr());
+                    let (lo32, hi32) = (lo as u32, hi as u32);
+                    order.par_chunks(1 << 12).for_each(|block| {
+                        let out = &out;
+                        for &(g, _, vertices, i) in block {
+                            if i < lo32 || i >= hi32 {
+                                continue;
+                            }
+                            let len = geometry.raw(g, vertices).len() as u32;
+                            // SAFETY: each `i` in `lo..hi` is in order once.
+                            unsafe { *out.0.add((i - lo32) as usize) = len };
+                        }
+                        crate::buf::relieve();
+                    });
+                    w.write_at(lo, &stage);
+                }
+                // SAFETY: all `n` lengths were written sequentially.
+                unsafe { w.finish() }
             }
-            crate::buf::relieve();
-        });
+        };
 
         let (mut g, mut a, mut vertices) = (0u64, 0u64, 0u64);
         for (i, (f, &len)) in self.features.iter_mut().zip(lens.iter()).enumerate() {
@@ -716,64 +1124,144 @@ impl FeatureStore {
         drop(lens);
 
         let pooled = !self.pool_offsets.is_empty();
-        let mut new_geometry: Buf<u8> = Buf::with_capacity(g as usize);
-        let mut new_attrs: Buf<Attr> = Buf::with_capacity(a as usize);
-        let mut new_pool: Buf<PoolOffsets> =
-            Buf::with_capacity(if pooled { a as usize } else { 0 });
-        let to = (
-            Shared(new_geometry.as_mut_ptr()),
-            Shared(new_attrs.as_mut_ptr()),
-            Shared(new_pool.as_mut_ptr()),
-        );
-        let (features, attrs, pool) = (&self.features, &self.attrs, &self.pool_offsets);
-        let per_feature = (g + a * 8) / n as u64 + 80;
-        let buckets = (n as u64 * per_feature)
-            .div_ceil(bucket_bytes.max(1))
-            .max(1) as usize;
-        for b in 0..buckets {
-            let (lo, hi) = ((n * b / buckets) as u32, (n * (b + 1) / buckets) as u32);
-            order.par_chunks(1 << 12).for_each(|block| {
-                let to = &to;
-                for &(og, oa, vertices, i) in block {
-                    if i < lo || i >= hi {
-                        continue;
-                    }
-                    let f = &features[i as usize];
-                    let bytes = geometry.raw(og, vertices);
-                    let (oa, len) = (oa as usize, f.attr_len as usize);
-                    // SAFETY: the features' new places are disjoint and lie
-                    // within the capacities, and each feature is copied once.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            to.0.0.add(f.geom_start as usize),
-                            bytes.len(),
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            attrs.slice(oa, len).as_ptr(),
-                            to.1.0.add(f.attr_start as usize),
-                            len,
-                        );
-                        if pooled {
+        let mut new_geometry = FileBufWriter::<u8>::new(g as usize);
+        let mut new_attrs = FileBufWriter::<Attr>::new(a as usize);
+        let mut new_pool = FileBufWriter::<PoolOffsets>::new(if pooled { a as usize } else { 0 });
+
+        {
+            let geometry = self.geometry.read();
+            let (features, attrs, pool) = (&self.features, &self.attrs, &self.pool_offsets);
+            if !new_geometry.is_file() && !new_attrs.is_file() && !new_pool.is_file() {
+                let to = (
+                    Shared(new_geometry.as_heap_mut_ptr().unwrap()),
+                    Shared(new_attrs.as_heap_mut_ptr().unwrap()),
+                    Shared(new_pool.as_heap_mut_ptr().unwrap()),
+                );
+                order.par_chunks(1 << 12).for_each(|block| {
+                    let to = &to;
+                    for &(og, oa, vertices, i) in block {
+                        let f = &features[i as usize];
+                        let bytes = geometry.raw(og, vertices);
+                        let (oa, len) = (oa as usize, f.attr_len as usize);
+                        // SAFETY: each feature's destination slice is disjoint and in bounds.
+                        unsafe {
                             std::ptr::copy_nonoverlapping(
-                                pool[oa..oa + len].as_ptr(),
-                                to.2.0.add(f.attr_start as usize),
+                                bytes.as_ptr(),
+                                to.0.0.add(f.geom_start as usize),
+                                bytes.len(),
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                attrs.slice(oa, len).as_ptr(),
+                                to.1.0.add(f.attr_start as usize),
                                 len,
                             );
+                            if pooled {
+                                std::ptr::copy_nonoverlapping(
+                                    pool[oa..oa + len].as_ptr(),
+                                    to.2.0.add(f.attr_start as usize),
+                                    len,
+                                );
+                            }
                         }
                     }
+                    crate::buf::relieve();
+                });
+            } else {
+                let attr_stride = std::mem::size_of::<Attr>() as u64
+                    + if pooled {
+                        std::mem::size_of::<PoolOffsets>() as u64
+                    } else {
+                        0
+                    };
+                let mut lo = 0usize;
+                while lo < n {
+                    let g_lo = features[lo].geom_start;
+                    let a_lo = features[lo].attr_start;
+                    let mut hi = lo + 1;
+                    while hi < n {
+                        let g_next = if hi + 1 < n {
+                            features[hi + 1].geom_start
+                        } else {
+                            g
+                        };
+                        let a_next = if hi + 1 < n {
+                            features[hi + 1].attr_start
+                        } else {
+                            a
+                        };
+                        let bytes = (g_next - g_lo) + (a_next - a_lo) * attr_stride;
+                        if bytes > stage_budget {
+                            break;
+                        }
+                        hi += 1;
+                    }
+                    let g_hi = if hi < n { features[hi].geom_start } else { g };
+                    let a_hi = if hi < n { features[hi].attr_start } else { a };
+                    let g_len = (g_hi - g_lo) as usize;
+                    let a_len = (a_hi - a_lo) as usize;
+                    let mut stage_g: Vec<u8> = Vec::with_capacity(g_len);
+                    let mut stage_a: Vec<Attr> = Vec::with_capacity(a_len);
+                    let mut stage_p: Vec<PoolOffsets> =
+                        Vec::with_capacity(if pooled { a_len } else { 0 });
+                    let to = (
+                        Shared(stage_g.as_mut_ptr()),
+                        Shared(stage_a.as_mut_ptr()),
+                        Shared(stage_p.as_mut_ptr()),
+                    );
+                    let (lo32, hi32) = (lo as u32, hi as u32);
+                    order.par_chunks(1 << 12).for_each(|block| {
+                        let to = &to;
+                        for &(og, oa, vertices, i) in block {
+                            if i < lo32 || i >= hi32 {
+                                continue;
+                            }
+                            let f = &features[i as usize];
+                            let bytes = geometry.raw(og, vertices);
+                            let (oa, len) = (oa as usize, f.attr_len as usize);
+                            // SAFETY: features in `lo..hi` partition `[g_lo, g_hi)` and `[a_lo, a_hi)`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    to.0.0.add((f.geom_start - g_lo) as usize),
+                                    bytes.len(),
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    attrs.slice(oa, len).as_ptr(),
+                                    to.1.0.add((f.attr_start - a_lo) as usize),
+                                    len,
+                                );
+                                if pooled {
+                                    std::ptr::copy_nonoverlapping(
+                                        pool[oa..oa + len].as_ptr(),
+                                        to.2.0.add((f.attr_start - a_lo) as usize),
+                                        len,
+                                    );
+                                }
+                            }
+                        }
+                        crate::buf::relieve();
+                    });
+                    // SAFETY: every byte/attr/pool entry in this bucket was initialized above.
+                    unsafe {
+                        stage_g.set_len(g_len);
+                        stage_a.set_len(a_len);
+                        if pooled {
+                            stage_p.set_len(a_len);
+                        }
+                    }
+                    new_geometry.write_at(g_lo as usize, &stage_g);
+                    new_attrs.write_at(a_lo as usize, &stage_a);
+                    if pooled {
+                        new_pool.write_at(a_lo as usize, &stage_p);
+                    }
+                    lo = hi;
                 }
-                crate::buf::relieve();
-            });
-        }
-        // SAFETY: every byte and attribute was written above.
-        unsafe {
-            new_geometry.set_len(g as usize);
-            new_attrs.set_len(a as usize);
-            if pooled {
-                new_pool.set_len(a as usize);
             }
         }
+        drop(order);
+        // SAFETY: every byte, attribute, and pool offset was written above.
+        let (new_geometry, new_attrs, new_pool) =
+            unsafe { (new_geometry.finish(), new_attrs.finish(), new_pool.finish()) };
         let mut geometry = Geometry::default();
         geometry.append(new_geometry, vertices);
         self.geometry = geometry;
@@ -790,8 +1278,18 @@ impl FeatureStore {
         if nv == 0 {
             return;
         }
-        let mut new_id: Buf<u32> = Buf::with_capacity(nv);
-        new_id.resize(nv, u32::MAX);
+        let stage_budget = bucket_bytes.clamp(32 << 20, 256 << 20);
+        let mut new_id: Buf<u32> = if (nv * std::mem::size_of::<u32>()) as u64 <= stage_budget {
+            crate::buf::on_heap(|| {
+                let mut b = Buf::with_capacity(nv);
+                b.resize(nv, u32::MAX);
+                b
+            })
+        } else {
+            let mut b = Buf::with_capacity(nv);
+            b.resize(nv, u32::MAX);
+            b
+        };
         let mut next = 0u32;
         for (k, a) in self.attrs.iter_mut().enumerate() {
             let v = &mut new_id[a.value as usize];
@@ -816,46 +1314,80 @@ impl FeatureStore {
             let start = if o == 0 { 0 } else { old.ends.get(o - 1) };
             (start as usize, old.ends.get(o) as usize)
         };
-        let mut types: Buf<i8> = Buf::with_capacity(nv);
-        types.resize(nv, 0);
-        let mut ends: Buf<u64> = Buf::with_capacity(nv);
-        ends.resize(nv, 0);
+        let fit_meta = (nv * 5) as u64 <= stage_budget;
+        let mut types: Buf<i8> = if fit_meta {
+            crate::buf::on_heap(|| {
+                let mut b = Buf::with_capacity(nv);
+                b.resize(nv, 0);
+                b
+            })
+        } else {
+            let mut b = Buf::with_capacity(nv);
+            b.resize(nv, 0);
+            b
+        };
+        let mut lens: Buf<u32> = if fit_meta {
+            crate::buf::on_heap(|| {
+                let mut b = Buf::with_capacity(nv);
+                b.resize(nv, 0);
+                b
+            })
+        } else {
+            let mut b = Buf::with_capacity(nv);
+            b.resize(nv, 0);
+            b
+        };
         for (o, &n) in new_id.iter().enumerate() {
             let (start, end) = span(o);
             types[n as usize] = old.types[o];
-            ends[n as usize] = (end - start) as u64;
+            lens[n as usize] = (end - start) as u32;
             if o % (1 << 16) == 0 {
                 crate::buf::relieve();
             }
         }
-        let mut total = 0;
-        for e in ends.iter_mut() {
-            total += *e;
-            *e = total;
-        }
+        types.settle();
 
-        let mut bytes: Buf<u8> = Buf::with_capacity(total as usize);
-        let to = Shared(bytes.as_mut_ptr());
-        let buckets = total.div_ceil(bucket_bytes.max(1)).max(1) as usize;
-        for b in 0..buckets {
-            let (lo, hi) = ((nv * b / buckets) as u32, (nv * (b + 1) / buckets) as u32);
+        let mut total = 0u64;
+        let mut packed = Ends::default();
+        if (nv * std::mem::size_of::<u32>()) as u64 <= stage_budget {
+            crate::buf::on_heap(|| {
+                packed.reserve(nv);
+                for (i, &l) in lens.iter().enumerate() {
+                    total += u64::from(l);
+                    packed.push(total);
+                    if i % (1 << 16) == 0 {
+                        crate::buf::relieve();
+                    }
+                }
+            });
+        } else {
+            packed.reserve(nv);
+            for (i, &l) in lens.iter().enumerate() {
+                total += u64::from(l);
+                packed.push(total);
+                if i % (1 << 16) == 0 {
+                    crate::buf::relieve();
+                }
+            }
+        }
+        drop(lens);
+
+        let mut bytes = FileBufWriter::<u8>::new(total as usize);
+        if !bytes.is_file() {
+            let to = Shared(bytes.as_heap_mut_ptr().unwrap());
             new_id
                 .par_chunks(1 << 14)
                 .enumerate()
                 .for_each(|(c, block)| {
                     let to = &to;
                     for (k, &n) in block.iter().enumerate() {
-                        if n < lo || n >= hi {
-                            continue;
-                        }
                         let (start, end) = span((c << 14) + k);
                         let at = if n == 0 {
                             0
                         } else {
-                            ends[n as usize - 1] as usize
+                            packed.get(n as usize - 1) as usize
                         };
-                        // SAFETY: the values' new places are disjoint and lie
-                        // within the capacity, and each value is copied once.
+                        // SAFETY: the values' new places are disjoint and in bounds.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 old.bytes.as_ptr().add(start),
@@ -866,15 +1398,55 @@ impl FeatureStore {
                     }
                     crate::buf::relieve();
                 });
+        } else {
+            let mut lo = 0usize;
+            while lo < nv {
+                let b_lo = if lo == 0 { 0 } else { packed.get(lo - 1) };
+                let mut hi = lo + 1;
+                while hi < nv && packed.get(hi) - b_lo <= stage_budget {
+                    hi += 1;
+                }
+                let b_hi = packed.get(hi - 1);
+                let b_len = (b_hi - b_lo) as usize;
+                let mut stage: Vec<u8> = Vec::with_capacity(b_len);
+                let to = Shared(stage.as_mut_ptr());
+                let (lo32, hi32) = (lo as u32, hi as u32);
+                new_id
+                    .par_chunks(1 << 14)
+                    .enumerate()
+                    .for_each(|(c, block)| {
+                        let to = &to;
+                        for (k, &n) in block.iter().enumerate() {
+                            if n < lo32 || n >= hi32 {
+                                continue;
+                            }
+                            let (start, end) = span((c << 14) + k);
+                            let at = if n == 0 {
+                                0
+                            } else {
+                                packed.get(n as usize - 1)
+                            };
+                            // SAFETY: values in `lo..hi` partition `[b_lo, b_hi)`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    old.bytes.as_ptr().add(start),
+                                    to.0.add((at - b_lo) as usize),
+                                    end - start,
+                                )
+                            };
+                        }
+                        crate::buf::relieve();
+                    });
+                // SAFETY: every byte in `[b_lo, b_hi)` was initialized above.
+                unsafe { stage.set_len(b_len) };
+                bytes.write_at(b_lo as usize, &stage);
+                lo = hi;
+            }
         }
-        // SAFETY: every byte was written above.
-        unsafe { bytes.set_len(total as usize) };
-        let mut packed = Ends::default();
-        packed.reserve(nv);
-        for &e in ends.iter() {
-            packed.push(e);
-        }
-        drop(ends);
+        drop(new_id);
+        packed.settle();
+        // SAFETY: every byte in `0..total` was written above.
+        let bytes = unsafe { bytes.finish() };
         self.values = Values {
             types,
             ends: packed,
@@ -895,6 +1467,84 @@ impl FeatureStore {
     }
 }
 
+/// Sorts `buf` by `key` without running parallel random writes directly into
+/// a file-backed `MAP_SHARED` mapping (which triggers heavy write
+/// amplification on CoW filesystems like btrfs).
+fn sort_buf_by_key<T, K, F>(buf: &mut Buf<T>, key: F)
+where
+    T: Copy + Send + Sync,
+    K: Ord + Send,
+    F: Fn(&T) -> K + Sync,
+{
+    let n = buf.len();
+    if n <= 1 {
+        return;
+    }
+    if !buf.in_file() {
+        buf.par_sort_unstable_by_key(key);
+        return;
+    }
+    let elem_size = std::mem::size_of::<T>().max(1);
+    let budget = crate::buf::budget();
+    let run_bytes = if budget == u64::MAX {
+        256 << 20
+    } else {
+        (budget / 4).clamp(32 << 20, 256 << 20)
+    };
+    let run_len = (run_bytes as usize / elem_size).max(1);
+    if n <= run_len {
+        let mut v = buf.to_vec();
+        *buf = Buf::new();
+        v.par_sort_unstable_by_key(key);
+        *buf = Buf::from(v);
+        return;
+    }
+    let mut runs: Vec<Buf<T>> = Vec::with_capacity(n.div_ceil(run_len));
+    for start in (0..n).step_by(run_len) {
+        let end = (start + run_len).min(n);
+        let mut v = buf[start..end].to_vec();
+        v.par_sort_unstable_by_key(&key);
+        let mut r = Buf::from(v);
+        r.settle();
+        runs.push(r);
+        crate::buf::relieve();
+    }
+    *buf = Buf::new();
+    let mut pos = vec![0usize; runs.len()];
+    let mut heap: BinaryHeap<Reverse<(K, usize)>> = BinaryHeap::with_capacity(runs.len());
+    for (r, run) in runs.iter().enumerate() {
+        if !run.is_empty() {
+            heap.push(Reverse((key(&run[0]), r)));
+        }
+    }
+    let out_cap = ((4 << 20) / elem_size).max(1024).min(n);
+    let mut out_chunk = Vec::with_capacity(out_cap);
+    let mut writer = FileBufWriter::<T>::new(n);
+    let mut written = 0usize;
+    while let Some(Reverse((_, r))) = heap.pop() {
+        let idx = pos[r];
+        out_chunk.push(runs[r][idx]);
+        pos[r] = idx + 1;
+        if pos[r] < runs[r].len() {
+            heap.push(Reverse((key(&runs[r][pos[r]]), r)));
+        }
+        if out_chunk.len() == out_cap {
+            writer.write_at(written, &out_chunk);
+            written += out_chunk.len();
+            out_chunk.clear();
+            crate::buf::relieve();
+        }
+    }
+    if !out_chunk.is_empty() {
+        writer.write_at(written, &out_chunk);
+        written += out_chunk.len();
+    }
+    debug_assert_eq!(written, n);
+    drop(runs);
+    // SAFETY: all `n` elements were written sequentially.
+    *buf = unsafe { writer.finish() };
+}
+
 /// Sets item `i` of a column that is empty while all its items are 0.
 pub fn set_sparse<T: Copy + Default + PartialEq>(column: &mut Buf<T>, i: usize, v: T) {
     if v == T::default() && column.len() <= i {
@@ -906,18 +1556,60 @@ pub fn set_sparse<T: Copy + Default + PartialEq>(column: &mut Buf<T>, i: usize, 
     column[i] = v;
 }
 
-/// Puts a column that is empty while all its items are 0 in `order`.
-fn permute<T: Copy + Default>(column: &mut Buf<T>, order: &[u32]) {
-    if column.is_empty() {
-        return;
-    }
-    column.resize(order.len(), T::default());
-    *column = order.iter().map(|&i| column[i as usize]).collect();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_features_in_place_permutes_sparse_columns() {
+        let mut store = FeatureStore::default();
+        let specs = [
+            (30u64, 1u64, 100u64, 5i64, 900u64),
+            (10, 2, 0, 0, 0),
+            (20, 0, 200, 15, 0),
+            (10, 1, 300, 0, 700),
+            (20, 0, 0, 25, 0),
+        ];
+        // Ensure every (ix, seq) is distinct.
+        let mut seen_seq = 0u64;
+        for (i, &(ix, _, id, ext, lp)) in specs.iter().enumerate() {
+            seen_seq += 1;
+            store.features.push(Feature {
+                ix,
+                seq: 100 - seen_seq,
+                ..Default::default()
+            });
+            store.set_extras(i, id, ext, lp);
+        }
+        let mut expected: Vec<(u64, u64, u64, i64, u64)> = (0..specs.len())
+            .map(|i| {
+                let f = store.features[i];
+                (
+                    f.ix,
+                    f.seq,
+                    store.id(i),
+                    store.extent(i),
+                    store.label_point(i),
+                )
+            })
+            .collect();
+        expected.sort_by_key(|&(ix, seq, _, _, _)| (ix, seq));
+
+        store.sort_features();
+        let got: Vec<(u64, u64, u64, i64, u64)> = (0..specs.len())
+            .map(|i| {
+                let f = store.features[i];
+                (
+                    f.ix,
+                    f.seq,
+                    store.id(i),
+                    store.extent(i),
+                    store.label_point(i),
+                )
+            })
+            .collect();
+        assert_eq!(got, expected);
+    }
 
     #[test]
     fn ends_past_4_gb() {

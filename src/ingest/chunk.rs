@@ -10,7 +10,7 @@ use tippecanoe::mvt::{MVT_DOUBLE, MVT_NULL};
 use tippecanoe::serial::{SerialVal, Vertex};
 
 use crate::buf::Buf;
-use crate::store::{Attr, Feature};
+use crate::store::{Attr, Ends, Feature};
 
 /// Number of shards of the global value table, which are built in parallel.
 pub const SHARDS: usize = 64;
@@ -70,7 +70,7 @@ pub struct Interner {
     pub types: Buf<i8>,
     pub hashes: Buf<u64>,
     /// End offsets in `bytes`; entry `i` is `bytes[ends[i-1]..ends[i]]`.
-    pub ends: Buf<usize>,
+    pub(crate) ends: Ends,
     pub bytes: Buf<u8>,
     table: Buf<u32>,
 }
@@ -88,13 +88,44 @@ impl Interner {
 
     pub fn get(&self, i: u32) -> (i32, &[u8]) {
         let i = i as usize;
-        let start = if i == 0 { 0 } else { self.ends[i - 1] };
-        (self.types[i] as i32, &self.bytes[start..self.ends[i]])
+        let start = if i == 0 {
+            0
+        } else {
+            self.ends.get(i - 1) as usize
+        };
+        (
+            self.types[i] as i32,
+            &self.bytes[start..self.ends.get(i) as usize],
+        )
     }
 
     pub fn get_str(&self, i: u32) -> &str {
         // SAFETY: only valid UTF-8 is interned.
         unsafe { std::str::from_utf8_unchecked(self.get(i).1) }
+    }
+
+    /// Reserves room for `n` distinct entries before interning, avoiding
+    /// repeated rehash/doubling allocations on large shards.
+    pub fn reserve(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.types.reserve(n);
+        self.hashes.reserve(n);
+        self.ends.reserve(n);
+        let slots = (n.saturating_mul(2).max(1024)).next_power_of_two();
+        if self.table.len() < slots {
+            self.table = Buf::new();
+            self.table.resize(slots, EMPTY);
+            let mask = slots - 1;
+            for (i, &h) in self.hashes.iter().enumerate() {
+                let mut slot = (h as usize) & mask;
+                while self.table[slot] != EMPTY {
+                    slot = (slot + 1) & mask;
+                }
+                self.table[slot] = i as u32;
+            }
+        }
     }
 
     fn grow(&mut self) {
@@ -141,7 +172,7 @@ impl Interner {
         self.types.push(type_ as i8);
         self.hashes.push(h);
         self.bytes.extend_from_slice(s);
-        self.ends.push(self.bytes.len());
+        self.ends.push(self.bytes.len() as u64);
         id
     }
 

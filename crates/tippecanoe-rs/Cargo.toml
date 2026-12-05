@@ -48,4 +48,4 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 flatbuffers = "25"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }

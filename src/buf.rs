@@ -1045,26 +1045,36 @@ impl<T: Copy> FileBufWriter<T> {
                 inner: WriterInner::Heap(Buf::with_capacity(len)),
             };
         }
-        let bytes = len.checked_mul(size).expect("capacity overflow");
         #[cfg(unix)]
-        if !needs_drop::<T>()
-            && place_in_file(bytes)
-            && let Some((file, off, aligned)) = file_reserve(bytes)
         {
-            return FileBufWriter {
+            let bytes = len.checked_mul(size).expect("capacity overflow");
+            if !needs_drop::<T>()
+                && place_in_file(bytes)
+                && let Some((file, off, aligned)) = file_reserve(bytes)
+            {
+                return FileBufWriter {
+                    len,
+                    inner: WriterInner::File {
+                        file,
+                        off,
+                        aligned,
+                        written_end: 0,
+                    },
+                };
+            }
+            let b = on_heap(|| Buf::with_capacity(len));
+            FileBufWriter {
                 len,
-                inner: WriterInner::File {
-                    file,
-                    off,
-                    aligned,
-                    written_end: 0,
-                },
-            };
+                inner: WriterInner::Heap(b),
+            }
         }
-        let b = on_heap(|| Buf::with_capacity(len));
-        FileBufWriter {
-            len,
-            inner: WriterInner::Heap(b),
+        #[cfg(not(unix))]
+        {
+            let _ = len.checked_mul(size).expect("capacity overflow");
+            FileBufWriter {
+                len,
+                inner: WriterInner::Heap(Buf::with_capacity(len)),
+            }
         }
     }
 

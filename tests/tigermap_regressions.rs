@@ -269,3 +269,133 @@ fn feature_collection_parallel_and_streaming_match_serial() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression test for issue #134:
+/// 1. `-zg` alone must not populate `FeatureStore::extents` (so `sort_features`
+///    stays on its in-place path without a 2x copy), whereas `-zg -as` still
+///    computes and stores extents.
+/// 2. Mixed points + polygons tiled under `-zg --drop-densest-as-needed
+///    --extend-zooms-if-still-dropping` with a tight memory budget (forcing
+///    chunked child streaming, compressed spool spills, rate-dropped point
+///    elision, and sub-region pager trims) must match the unconstrained
+///    single-threaded output byte for byte.
+#[test]
+fn memory_and_spool_optimizations_preserve_exact_output() {
+    let _g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("manby-issue134-mem-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("mixed-addresses.geojson");
+    {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&input).unwrap());
+        writeln!(f, r#"{{"type":"FeatureCollection","features":["#).unwrap();
+        let total = 25_000usize;
+        for i in 0..total {
+            let lon = -122.0 + (i % 500) as f64 * 0.015 + (i / 500) as f64 * 0.0002;
+            let lat = 37.0 + (i / 500) as f64 * 0.025;
+            let comma = if i + 1 < total { "," } else { "" };
+            if i % 5 == 0 {
+                // Building polygon with unique address attributes
+                writeln!(
+                    f,
+                    r#"{{"type":"Feature","properties":{{"addr:housenumber":"{i}","addr:street":"Oak St {}","@id":{i},"@timestamp":"2026-01-01T00:00:{:02}Z"}},"geometry":{{"type":"Polygon","coordinates":[[[{lon:.6},{lat:.6}],[{:.6},{lat:.6}],[{:.6},{:.6}],[{lon:.6},{:.6}],[{lon:.6},{lat:.6}]]]}}}}{comma}"#,
+                    i % 73,
+                    i % 60,
+                    lon + 0.0004,
+                    lon + 0.0004,
+                    lat + 0.0003,
+                    lat + 0.0003,
+                )
+                .unwrap();
+            } else {
+                // Address point
+                writeln!(
+                    f,
+                    r#"{{"type":"Feature","properties":{{"addr:housenumber":"{i}","addr:street":"Main St {}","@id":{i}}},"geometry":{{"type":"Point","coordinates":[{lon:.6},{lat:.6}]}}}}{comma}"#,
+                    i % 97,
+                )
+                .unwrap();
+            }
+        }
+        writeln!(f, "]}}").unwrap();
+    }
+
+    // Verify `-zg` alone leaves `store.extents` empty while `-zg -as` populates it.
+    let argv_zg: Vec<String> = [
+        "manby",
+        "-q",
+        "-zg",
+        "--drop-densest-as-needed",
+        "-o",
+        "unused.pmtiles",
+    ]
+    .into_iter()
+    .map(String::from)
+    .chain(std::iter::once(input.to_string_lossy().into_owned()))
+    .collect();
+    let mut o_zg = manby::options::parse_args(&argv_zg).unwrap();
+    o_zg.resolve().unwrap();
+    let store_zg = manby::ingest::read_inputs(&o_zg).unwrap();
+    assert!(
+        store_zg.extents.is_empty(),
+        "-zg alone should not populate store.extents"
+    );
+
+    let mut argv_as = argv_zg.clone();
+    argv_as.insert(3, "--drop-smallest-as-needed".to_string());
+    let mut o_as = manby::options::parse_args(&argv_as).unwrap();
+    o_as.resolve().unwrap();
+    let store_as = manby::ingest::read_inputs(&o_as).unwrap();
+    assert!(
+        !store_as.extents.is_empty(),
+        "-zg --drop-smallest-as-needed must populate store.extents"
+    );
+    drop(store_zg);
+    drop(store_as);
+
+    // Compare unconstrained single-threaded run against tight-budget multi-threaded run.
+    let out = dir.join("mixed.pmtiles");
+    let run_with_budget = |budget: &str, threads: usize| -> (manby::Summary, Vec<u8>) {
+        let argv: Vec<String> = [
+            "manby",
+            "-q",
+            "-f",
+            "-zg",
+            "--drop-densest-as-needed",
+            "--extend-zooms-if-still-dropping",
+            "--maximum-tile-features=1500",
+            "--memory-budget",
+            budget,
+            "-l",
+            "streetaddress",
+            "-o",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain([
+            out.to_string_lossy().into_owned(),
+            input.to_string_lossy().into_owned(),
+        ])
+        .collect();
+        let mut o = manby::options::parse_args(&argv).unwrap();
+        o.threads = threads;
+        o.tippecanoe_cpus = 4;
+        // Keep metadata command line identical across runs.
+        o.commandline = "test".to_string();
+        let s = manby::run(&o).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        (s, bytes)
+    };
+
+    let (s_big, bytes_big) = run_with_budget("4G", 1);
+    let (s_tight, bytes_tight) = run_with_budget("4M", 4);
+    assert_eq!(s_big.features, 25_000);
+    assert_eq!(s_big.features, s_tight.features);
+    assert_eq!(s_big.tiles, s_tight.tiles);
+    assert_eq!(s_big.maxzoom, s_tight.maxzoom);
+    assert_eq!(
+        bytes_big, bytes_tight,
+        "tight-budget multi-threaded output differs from unconstrained baseline"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

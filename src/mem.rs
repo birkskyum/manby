@@ -403,6 +403,10 @@ const REGION: usize = 256 << 10;
 const SPOOL_SHARDS: usize = 16;
 /// Regions read back from the file that a spool keeps for the next reads.
 const CACHED: usize = 32;
+/// Minimum and maximum block sizes to try LZ4 compression on when spilling a
+/// region to the temporary file.
+const MIN_COMPRESS_LEN: usize = 1024;
+const MAX_COMPRESS_LEN: usize = 16 << 20;
 const NO_SHARD: u32 = u32::MAX;
 
 static NEXT_SPOOL_SHARD: AtomicUsize = AtomicUsize::new(0);
@@ -448,22 +452,36 @@ impl Rest {
     }
 }
 
+/// Metadata for one logical region written to the spool's temporary file.
+#[derive(Clone, Copy)]
+struct Written {
+    /// Uncompressed length of the logical region.
+    raw_len: usize,
+    /// Byte offset in `Spool::file`.
+    file_off: u64,
+    /// On-disk byte length when LZ4-compressed, or `0` when stored raw.
+    compressed_len: usize,
+}
+
 /// Data at rest: written once and read back later, kept in memory in large
 /// blocks while `Rest` has room and otherwise in an unlinked temporary file,
 /// whose pages are in the page cache but not part of the process's memory.
 /// Writes are collected per thread into regions; a full region stays in
-/// memory or is written out in one piece.
+/// memory or is written out (LZ4-compressed when compressible) in one piece.
 pub struct Spool {
     dir: PathBuf,
     rest: Arc<Rest>,
     file: OnceLock<std::result::Result<File, String>>,
+    /// Next logical offset returned to callers.
     len: AtomicU64,
+    /// Next physical byte offset in `file`.
+    file_len: AtomicU64,
     shards: Vec<Mutex<Option<Region>>>,
     /// Full regions in memory, by start.
     kept: RwLock<BTreeMap<u64, Vec<u8>>>,
     kept_bytes: AtomicU64,
-    /// Regions in the file, by start, with their lengths.
-    written: RwLock<BTreeMap<u64, usize>>,
+    /// Regions in the file, by logical start.
+    written: RwLock<BTreeMap<u64, Written>>,
     has_written: AtomicBool,
     cache: RwLock<Vec<(u64, Arc<Vec<u8>>)>>,
 }
@@ -481,6 +499,7 @@ impl Spool {
             rest: rest.clone(),
             file: OnceLock::new(),
             len: AtomicU64::new(0),
+            file_len: AtomicU64::new(0),
             shards: (0..SPOOL_SHARDS).map(|_| Mutex::new(None)).collect(),
             kept: RwLock::new(BTreeMap::new()),
             kept_bytes: AtomicU64::new(0),
@@ -497,6 +516,39 @@ impl Spool {
             .map_err(|m| Error::new(EXIT_OPEN, m.clone()))
     }
 
+    /// Writes `data` to the temporary file (LZ4-compressed when that saves at
+    /// least 12.5%) and publishes it under logical offset `start`.
+    fn write_spilled(&self, start: u64, data: &[u8]) -> crate::Result<()> {
+        let compressed = if data.len() >= MIN_COMPRESS_LEN && data.len() <= MAX_COMPRESS_LEN {
+            let c = lz4_flex::block::compress(data);
+            if c.len() < data.len() - (data.len() >> 3) {
+                Some(c)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (disk_bytes, compressed_len) = match &compressed {
+            Some(c) => (c.as_slice(), c.len()),
+            None => (data, 0),
+        };
+        let file_off = self.file_len.fetch_add(disk_bytes.len() as u64, Relaxed);
+        self.file()?
+            .write_all_at(disk_bytes, file_off)
+            .map_err(|e| Error::new(EXIT_WRITE, format!("{}: {}", self.dir.display(), e)))?;
+        self.written.write().unwrap().insert(
+            start,
+            Written {
+                raw_len: data.len(),
+                file_off,
+                compressed_len,
+            },
+        );
+        self.has_written.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Keeps a full region in memory if there is room, or writes it out.
     fn retire(&self, start: u64, buf: Vec<u8>) -> crate::Result<()> {
         if self.rest.take(buf.capacity()) {
@@ -505,12 +557,7 @@ impl Spool {
             self.kept_bytes.fetch_add(cap, Ordering::Release);
             return Ok(());
         }
-        self.file()?
-            .write_all_at(&buf, start)
-            .map_err(|e| Error::new(EXIT_WRITE, format!("{}: {}", self.dir.display(), e)))?;
-        self.written.write().unwrap().insert(start, buf.len());
-        self.has_written.store(true, Ordering::Release);
-        Ok(())
+        self.write_spilled(start, &buf)
     }
 
     /// Stores `data`, returning where it is.
@@ -526,15 +573,32 @@ impl Spool {
             if self.rest.take(len) {
                 self.kept.write().unwrap().insert(at, parts.concat());
                 self.kept_bytes.fetch_add(len as u64, Ordering::Release);
+            } else if len <= MAX_COMPRESS_LEN {
+                let mut non_empty = parts.iter().copied().filter(|p| !p.is_empty());
+                let first = non_empty.next();
+                if let (Some(only), None) = (first, non_empty.next()) {
+                    self.write_spilled(at, only)?;
+                } else {
+                    let joined = parts.concat();
+                    self.write_spilled(at, &joined)?;
+                }
             } else {
-                let mut off = at;
+                let file_off = self.file_len.fetch_add(len as u64, Relaxed);
+                let mut off = file_off;
                 for p in parts {
                     self.file()?.write_all_at(p, off).map_err(|e| {
                         Error::new(EXIT_WRITE, format!("{}: {}", self.dir.display(), e))
                     })?;
                     off += p.len() as u64;
                 }
-                self.written.write().unwrap().insert(at, len);
+                self.written.write().unwrap().insert(
+                    at,
+                    Written {
+                        raw_len: len,
+                        file_off,
+                        compressed_len: 0,
+                    },
+                );
                 self.has_written.store(true, Ordering::Release);
             }
             return Ok(Stored::Spooled {
@@ -585,6 +649,21 @@ impl Spool {
         false
     }
 
+    fn load_written_region(&self, w: Written) -> crate::Result<Vec<u8>> {
+        let file = self.file()?;
+        let err =
+            |e: std::io::Error| Error::new(EXIT_READ, format!("{}: {}", self.dir.display(), e));
+        if w.compressed_len == 0 {
+            let mut b = vec![0u8; w.raw_len];
+            file.read_exact_at(&mut b, w.file_off).map_err(err)?;
+            return Ok(b);
+        }
+        let mut comp = vec![0u8; w.compressed_len];
+        file.read_exact_at(&mut comp, w.file_off).map_err(err)?;
+        lz4_flex::block::decompress(&comp, w.raw_len)
+            .map_err(|e| Error::new(EXIT_READ, format!("{}: {}", self.dir.display(), e)))
+    }
+
     fn read_written(&self, at: u64, out: &mut [u8], sequential: bool) -> crate::Result<bool> {
         if !self.has_written.load(Ordering::Acquire) {
             return Ok(false);
@@ -596,17 +675,70 @@ impl Spool {
             .unwrap()
             .range(..=at)
             .next_back()
-            .map(|(&s, &l)| (s, l));
-        let Some((start, len)) = region else {
+            .map(|(&s, &w)| (s, w));
+        let Some((start, w)) = region else {
             return Ok(false);
         };
-        if at < start || at + n > start + len as u64 {
+        if at < start || at + n > start + w.raw_len as u64 {
             return Ok(false);
+        }
+        if out.is_empty() {
+            return Ok(true);
         }
         let file = self.file()?;
         let err =
             |e: std::io::Error| Error::new(EXIT_READ, format!("{}: {}", self.dir.display(), e));
-        if sequential && out.len() < len && len <= REGION {
+        if w.compressed_len == 0 {
+            if sequential && out.len() < w.raw_len && w.raw_len <= REGION {
+                let cached = self
+                    .cache
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|(s, _)| *s == start)
+                    .map(|(_, b)| b.clone());
+                let buf = match cached {
+                    Some(b) => b,
+                    None => {
+                        let b = Arc::new(self.load_written_region(w)?);
+                        let mut cache = self.cache.write().unwrap();
+                        if let Some((_, existing)) = cache.iter().find(|(s, _)| *s == start) {
+                            existing.clone()
+                        } else {
+                            if cache.len() >= CACHED {
+                                cache.remove(0);
+                            }
+                            cache.push((start, b.clone()));
+                            b
+                        }
+                    }
+                };
+                let from = (at - start) as usize;
+                out.copy_from_slice(&buf[from..from + out.len()]);
+            } else {
+                file.read_exact_at(out, w.file_off + (at - start))
+                    .map_err(err)?;
+            }
+            return Ok(true);
+        }
+
+        // Whole-region read of a compressed block (such as a streamed child
+        // chunk): decompress directly into `out` without extra copies.
+        if at == start && out.len() == w.raw_len {
+            let mut comp = vec![0u8; w.compressed_len];
+            file.read_exact_at(&mut comp, w.file_off).map_err(err)?;
+            let got = lz4_flex::block::decompress_into(&comp, out)
+                .map_err(|e| Error::new(EXIT_READ, format!("{}: {}", self.dir.display(), e)))?;
+            if got != w.raw_len {
+                return Err(Error::new(
+                    EXIT_READ,
+                    format!("{}: truncated compressed spool region", self.dir.display()),
+                ));
+            }
+            return Ok(true);
+        }
+
+        if w.raw_len <= REGION {
             let cached = self
                 .cache
                 .read()
@@ -617,9 +749,7 @@ impl Spool {
             let buf = match cached {
                 Some(b) => b,
                 None => {
-                    let mut b = vec![0u8; len];
-                    file.read_exact_at(&mut b, start).map_err(err)?;
-                    let b = Arc::new(b);
+                    let b = Arc::new(self.load_written_region(w)?);
                     let mut cache = self.cache.write().unwrap();
                     if let Some((_, existing)) = cache.iter().find(|(s, _)| *s == start) {
                         existing.clone()
@@ -635,7 +765,9 @@ impl Spool {
             let from = (at - start) as usize;
             out.copy_from_slice(&buf[from..from + out.len()]);
         } else {
-            file.read_exact_at(out, at).map_err(err)?;
+            let b = self.load_written_region(w)?;
+            let from = (at - start) as usize;
+            out.copy_from_slice(&b[from..from + out.len()]);
         }
         Ok(true)
     }
@@ -644,6 +776,9 @@ impl Spool {
     /// from the file is kept for the reads that follow, for a reader that
     /// goes through the data in about the order it was written.
     fn read(&self, shard: u32, at: u64, out: &mut [u8], sequential: bool) -> crate::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
         // Retired regions stay in `kept` or `written` forever, so check them
         // under shared read locks before contending on the active writer shard.
         if self.read_kept(at, out) || self.read_written(at, out, sequential)? {
@@ -666,9 +801,10 @@ impl Spool {
         if self.read_kept(at, out) || self.read_written(at, out, sequential)? {
             return Ok(());
         }
-        let err =
-            |e: std::io::Error| Error::new(EXIT_READ, format!("{}: {}", self.dir.display(), e));
-        self.file()?.read_exact_at(out, at).map_err(err)
+        Err(Error::new(
+            EXIT_READ,
+            format!("{}: spool region at {} not found", self.dir.display(), at),
+        ))
     }
 
     /// A reader that holds the last region it touched, for scanning many
@@ -744,24 +880,84 @@ impl SpoolReader<'_> {
             .unwrap()
             .range(..=at)
             .next_back()
-            .map(|(&s, &l)| (s, l));
+            .map(|(&s, &w)| (s, w));
         let file = self.spool.file()?;
         let err = |e: std::io::Error| {
             Error::new(EXIT_READ, format!("{}: {}", self.spool.dir.display(), e))
         };
-        match region {
-            Some((start, rlen)) if rlen <= REGION && within(start, rlen) => {
-                self.buf.resize(rlen, 0);
-                file.read_exact_at(&mut self.buf, start).map_err(err)?;
+        let Some((start, w)) = region else {
+            return Err(Error::new(
+                EXIT_READ,
+                format!(
+                    "{}: spool region at {} not found",
+                    self.spool.dir.display(),
+                    at
+                ),
+            ));
+        };
+        if !within(start, w.raw_len) {
+            return Err(Error::new(
+                EXIT_READ,
+                format!(
+                    "{}: spool read at {}..{} out of region {}..{}",
+                    self.spool.dir.display(),
+                    at,
+                    at + n,
+                    start,
+                    start + w.raw_len as u64
+                ),
+            ));
+        }
+        let from = (at - start) as usize;
+        if w.compressed_len == 0 {
+            if w.raw_len <= REGION {
+                self.buf.resize(w.raw_len, 0);
+                file.read_exact_at(&mut self.buf, w.file_off).map_err(err)?;
                 self.region_start = start;
-                let from = (at - start) as usize;
                 Ok(&self.buf[from..from + len])
-            }
-            _ => {
+            } else {
                 self.scratch.resize(len, 0);
-                file.read_exact_at(&mut self.scratch, at).map_err(err)?;
+                file.read_exact_at(&mut self.scratch, w.file_off + from as u64)
+                    .map_err(err)?;
                 Ok(&self.scratch)
             }
+        } else if w.raw_len <= REGION {
+            self.scratch.resize(w.compressed_len, 0);
+            file.read_exact_at(&mut self.scratch, w.file_off)
+                .map_err(err)?;
+            self.buf.resize(w.raw_len, 0);
+            let got =
+                lz4_flex::block::decompress_into(&self.scratch, &mut self.buf).map_err(|e| {
+                    Error::new(EXIT_READ, format!("{}: {}", self.spool.dir.display(), e))
+                })?;
+            if got != w.raw_len {
+                return Err(Error::new(
+                    EXIT_READ,
+                    format!(
+                        "{}: truncated compressed spool region",
+                        self.spool.dir.display()
+                    ),
+                ));
+            }
+            self.region_start = start;
+            Ok(&self.buf[from..from + len])
+        } else {
+            let mut comp = vec![0u8; w.compressed_len];
+            file.read_exact_at(&mut comp, w.file_off).map_err(err)?;
+            self.scratch.resize(w.raw_len, 0);
+            let got = lz4_flex::block::decompress_into(&comp, &mut self.scratch).map_err(|e| {
+                Error::new(EXIT_READ, format!("{}: {}", self.spool.dir.display(), e))
+            })?;
+            if got != w.raw_len {
+                return Err(Error::new(
+                    EXIT_READ,
+                    format!(
+                        "{}: truncated compressed spool region",
+                        self.spool.dir.display()
+                    ),
+                ));
+            }
+            Ok(&self.scratch[from..from + len])
         }
     }
 }
@@ -1034,5 +1230,67 @@ mod tests {
             place.read_into(&spool, skip, &mut scratch).unwrap();
             assert_eq!(scratch.as_slice(), &want[skip as usize..]);
         }
+    }
+
+    #[test]
+    fn spool_compresses_compressible_spilled_blocks_and_preserves_bytes() {
+        let dir = std::env::temp_dir();
+        // Force every spilled region to disk.
+        let rest = Rest::new(0);
+        let spool = Spool::new(&dir, &rest);
+
+        // Compressible large block (like varint/delta child inputs).
+        let mut compressible = Vec::with_capacity(REGION);
+        for i in 0..(REGION / 8) {
+            compressible.extend_from_slice(&(i as u32).to_le_bytes());
+            compressible.extend_from_slice(&[0x01, 0x02, 0x00, 0x00]);
+        }
+        // Incompressible block (pseudo-random bytes, like gzipped tiles).
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut incompressible = Vec::with_capacity(REGION / 2);
+        for _ in 0..(REGION / 16) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            incompressible.extend_from_slice(&state.to_le_bytes());
+        }
+
+        let p_comp = spool
+            .store(&compressible)
+            .unwrap()
+            .place_in(&spool)
+            .unwrap();
+        let p_raw = spool
+            .store(&incompressible)
+            .unwrap()
+            .place_in(&spool)
+            .unwrap();
+
+        assert!(
+            spool.file_len.load(Relaxed) < spool.len.load(Relaxed),
+            "compressible block should shrink on disk: file_len={} len={}",
+            spool.file_len.load(Relaxed),
+            spool.len.load(Relaxed)
+        );
+
+        let mut got = Vec::new();
+        p_comp.read_into(&spool, 0, &mut got).unwrap();
+        assert_eq!(got, compressible);
+        p_comp.read_into(&spool, 1234, &mut got).unwrap();
+        assert_eq!(got.as_slice(), &compressible[1234..]);
+        p_raw.read_into(&spool, 0, &mut got).unwrap();
+        assert_eq!(got, incompressible);
+
+        let mut reader = spool.reader();
+        assert_eq!(
+            reader
+                .read_slice(p_comp.shard, p_comp.at + 500, 1000)
+                .unwrap(),
+            &compressible[500..1500]
+        );
+        assert_eq!(
+            reader.read_slice(p_raw.shard, p_raw.at + 100, 500).unwrap(),
+            &incompressible[100..600]
+        );
     }
 }

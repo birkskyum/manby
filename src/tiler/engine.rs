@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use tippecanoe::errors::{EXIT_ARGS, EXIT_IMPOSSIBLE, EXIT_INCOMPLETE};
 use tippecanoe::globals::MAX_ZOOM;
 use tippecanoe::mbtiles::{LayermapEntry, merge_layermaps};
-use tippecanoe::mvt::{MVT_NULL, MvtValue, stringified_to_mvt_value};
+use tippecanoe::mvt::{MvtValue, stringified_to_mvt_value};
 use tippecanoe::options::*;
 use tippecanoe::tile::Strategy;
 
@@ -30,12 +30,11 @@ use rayon::prelude::*;
 pub struct Ctx<'a> {
     pub store: &'a FeatureStore,
     pub o: &'a TileOptions,
-    pub value_null: Buf<bool>,
     /// The position of each layer when the layers are sorted by name.
     pub layer_rank: Vec<u32>,
     pub filter: Option<&'a crate::filter::Filter>,
     /// The encodings of the values, for writing tiles.
-    pub codes: ValueCodes,
+    pub codes: ValueCodes<'a>,
     /// Each key's slot in tippecanoe's key dedup cache.
     pub key_slots: Vec<u32>,
     /// `--accumulate-attribute`'s operation for each of the store's keys.
@@ -65,8 +64,6 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn new(store: &'a FeatureStore, o: &'a TileOptions, helpers: Arc<Helpers>) -> Ctx<'a> {
-        let value_null = store.values.iter().map(|v| v.type_ == MVT_NULL).collect();
-
         let mut order: Vec<usize> = (0..store.layers.len()).collect();
         order.sort_by(|&a, &b| store.layers[a].name.cmp(&store.layers[b].name));
         let mut layer_rank = vec![0u32; store.layers.len()];
@@ -105,7 +102,6 @@ impl<'a> Ctx<'a> {
             started: std::time::Instant::now(),
             store,
             o,
-            value_null,
             layer_rank,
             filter: o.filter.as_ref(),
         }
@@ -1967,6 +1963,9 @@ impl<'d, 's> Driver<'d, 's> {
                 }
             }
         }
+        if k == self.direct_deep && self.ctx.o.release_geometry {
+            self.ctx.store.geometry.clear();
+        }
         Ok(())
     }
 }
@@ -2015,7 +2014,13 @@ fn recv_soon(rx: &Receiver<Done>) -> Option<Done> {
 /// Reads a tile, reporting the first read at once, and makes it. Its children
 /// and the tile itself go into the spools while they wait.
 fn run_task(ctx: &Ctx<'_>, t: Task, tx: &Sender<Done>) -> crate::Result<Done> {
-    let mut rt = read_tile(ctx, &t.input, &t.rp, t.complexity)?;
+    let mut rt = read_tile(
+        ctx,
+        &t.input,
+        &t.rp,
+        t.complexity,
+        t.rp.children.then_some(&t.child_spool),
+    )?;
     if t.rp.children {
         let mut children = std::mem::take(&mut rt.children);
         store_inputs(&mut children, &t.child_spool)?;

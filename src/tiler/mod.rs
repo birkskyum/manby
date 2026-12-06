@@ -175,6 +175,9 @@ pub struct TileOptions {
     pub mlt: Option<crate::mlt::MltSettings>,
     /// `--shard`: the part of the tiles this run makes.
     pub shard: Option<crate::shard::Range>,
+    /// Drop `FeatureStore::geometry` once the root tile (`level 0`) finishes
+    /// copying features to zoom 1, reclaiming RAM and disk space for deeper zooms.
+    pub release_geometry: bool,
 }
 
 impl Default for TileOptions {
@@ -237,6 +240,7 @@ impl Default for TileOptions {
             memory_budget: u64::MAX,
             mlt: None,
             shard: None,
+            release_geometry: false,
         }
     }
 }
@@ -328,6 +332,7 @@ impl TileOptions {
                 },
             ),
             shard: None,
+            release_geometry: false,
         }
     }
 

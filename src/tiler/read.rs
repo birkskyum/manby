@@ -26,7 +26,7 @@ use tippecanoe::text::bit_reverse;
 use super::engine::Ctx;
 use super::util::{par_ranges, shift_right};
 use crate::buf::Buf;
-use crate::mem::{Spool, Stored};
+use crate::mem::{Place, Spool, Stored};
 use crate::store::Attr;
 use crate::store::{Chunked, Geometry, get_varint, put_varint};
 use std::sync::Arc;
@@ -86,16 +86,36 @@ const READ_PER_VERTEX: u64 = 4;
 const MAKE_PER_FEATURE: u64 = 200;
 const MAKE_PER_VERTEX: u64 = 16;
 
+/// Flush a child tile buffer to `child_spool` at a run boundary once it reaches
+/// this size, keeping child assembly on bounded heap buffers instead of growing
+/// `manby-memory` file regions by doubling.
+const CHILD_FLUSH_BYTES: usize = 256 << 10;
+/// Maximum total size of a child input kept as a single packed `Place` (so
+/// millions of small high-zoom tiles still park into 40-byte `Parked` slots).
+const CHILD_SINGLE_MAX: usize = 512 << 10;
+
 /// A run of features in a tile input.
 #[derive(Clone, Copy, Debug)]
 struct Run {
-    /// Where the run starts in `TileInput::data`.
+    /// Chunk index in `InputData::Chunks`, or `0` for `InputData::Single`.
+    chunk: u32,
+    /// Where the run starts in its chunk or single byte slice.
     start: u64,
     count: u32,
     /// The features' vertices.
     vertices: u32,
     /// The feature before the run, or `NO_FEATURE`.
     prev: u32,
+}
+
+enum InputData {
+    Single(Stored),
+    /// A large tile input streamed directly into `spool` in bounded chunks,
+    /// read one chunk at a time so multi-GB inputs never sit in memory whole.
+    Chunks {
+        spool: Arc<Spool>,
+        chunks: Vec<Place>,
+    },
 }
 
 /// The input of one tile: what tippecanoe writes into the temporary file for
@@ -113,9 +133,9 @@ pub struct TileInput {
     pub y: u32,
     /// The first tile reads every feature of the store.
     pub root: bool,
-    data: Stored,
-    /// The parts that the parent's read chunks wrote, until they are stored.
-    parts: Vec<Buf<u8>>,
+    data: InputData,
+    /// The parts that the parent's read chunks wrote, until `store_inputs`.
+    pending: Vec<ChildPart>,
     runs: Vec<Run>,
     count: usize,
     vertices: u64,
@@ -165,9 +185,11 @@ impl Parked {
             x: self.x,
             y: self.y,
             root: false,
-            data: crate::mem::Place::with_shard_byte(self.at, self.len as u64, self.shard)
-                .stored(spool, 0),
-            parts: Vec::new(),
+            data: InputData::Single(
+                crate::mem::Place::with_shard_byte(self.at, self.len as u64, self.shard)
+                    .stored(spool, 0),
+            ),
+            pending: Vec::new(),
             runs: Vec::new(),
             count: self.count as usize,
             vertices: self.vertices as u64,
@@ -220,10 +242,13 @@ impl TileInput {
     /// The input as a `Parked`, if its bytes are in `spool` with its runs
     /// and so all that is left of it is where they are.
     pub fn park(&self, spool: &Arc<Spool>) -> Option<Parked> {
-        let place = self.data.place_in(spool)?;
+        let InputData::Single(stored) = &self.data else {
+            return None;
+        };
+        let place = stored.place_in(spool)?;
         let small = |v: u64| u32::try_from(v).ok();
         if self.root
-            || !self.parts.is_empty()
+            || !self.pending.is_empty()
             || !self.runs.is_empty()
             || self.complexity == Some(NO_COMPLEXITY)
         {
@@ -251,8 +276,8 @@ impl TileInput {
             x,
             y,
             root: true,
-            data: Stored::Mem(Buf::new()),
-            parts: Vec::new(),
+            data: InputData::Single(Stored::Mem(Buf::new())),
+            pending: Vec::new(),
             runs: Vec::new(),
             count: features,
             vertices: 0,
@@ -269,8 +294,8 @@ impl TileInput {
             x,
             y,
             root: false,
-            data: Stored::Mem(Buf::new()),
-            parts: Vec::new(),
+            data: InputData::Single(Stored::Mem(Buf::new())),
+            pending: Vec::new(),
             runs: Vec::new(),
             count: 0,
             vertices: 0,
@@ -292,60 +317,64 @@ impl TileInput {
     }
 
     /// Appends a part that one read chunk of the parent wrote.
-    fn append(&mut self, part: ChildPart) {
-        let off: u64 = self.parts.iter().map(|p| p.len() as u64).sum();
-        let mut first = true;
-        for mut r in part.runs {
-            r.start += off;
-            if first {
-                r.prev = self.last;
-                first = false;
-            }
-            self.runs.push(r);
-        }
-        if !part.data.is_empty() {
-            self.parts.push(part.data);
+    fn append(&mut self, mut part: ChildPart) {
+        if let Some(first) = part.runs.first_mut() {
+            first.prev = self.last;
         }
         self.count += part.count;
         self.vertices += part.vertices;
-        self.last = part.last;
+        if part.count > 0 {
+            self.last = part.last;
+        }
+        if !part.runs.is_empty() {
+            self.pending.push(part);
+        }
     }
 
-    /// The runs and the features, from the input's bytes.
-    fn layout<'a>(&'a self, bytes: &'a [u8]) -> Layout<'a> {
-        if let Stored::Mem(_) = self.data {
-            return Layout {
+    /// The runs and the features, from the input's bytes or chunks.
+    fn layout<'a>(&'a self, bytes: Option<&'a [u8]>) -> Layout<'a> {
+        match &self.data {
+            InputData::Chunks { spool, chunks } => Layout {
                 runs: self.runs.clone(),
-                data: bytes,
+                data: LayoutData::Chunks { spool, chunks },
                 shift: self.shift,
-            };
-        }
-        let mut pos = 0;
-        let n = get_varint(bytes, &mut pos) as usize;
-        let mut runs = Vec::with_capacity(n);
-        for _ in 0..n {
-            let start = get_varint(bytes, &mut pos);
-            let count = get_varint(bytes, &mut pos) as u32;
-            let vertices = get_varint(bytes, &mut pos) as u32;
-            let prev = (get_varint(bytes, &mut pos) as u32).wrapping_sub(1);
-            runs.push(Run {
-                start,
-                count,
-                vertices,
-                prev,
-            });
-        }
-        Layout {
-            runs,
-            data: &bytes[pos..],
-            shift: self.shift,
+            },
+            InputData::Single(Stored::Mem(_)) => Layout {
+                runs: self.runs.clone(),
+                data: LayoutData::Single(bytes.unwrap_or(&[])),
+                shift: self.shift,
+            },
+            InputData::Single(Stored::Spooled { .. }) => {
+                let bytes = bytes.unwrap_or(&[]);
+                let mut pos = 0;
+                let n = get_varint(bytes, &mut pos) as usize;
+                let mut runs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let start = get_varint(bytes, &mut pos);
+                    let count = get_varint(bytes, &mut pos) as u32;
+                    let vertices = get_varint(bytes, &mut pos) as u32;
+                    let prev = (get_varint(bytes, &mut pos) as u32).wrapping_sub(1);
+                    runs.push(Run {
+                        chunk: 0,
+                        start,
+                        count,
+                        vertices,
+                        prev,
+                    });
+                }
+                Layout {
+                    runs,
+                    data: LayoutData::Single(&bytes[pos..]),
+                    shift: self.shift,
+                }
+            }
         }
     }
 
     /// The runs, as they go before the features in its stored bytes.
-    fn encode_runs(&self, out: &mut Vec<u8>) {
-        put_varint(out, self.runs.len() as u64);
-        for r in &self.runs {
+    fn encode_runs(runs: &[Run], out: &mut Vec<u8>) {
+        put_varint(out, runs.len() as u64);
+        for r in runs {
             put_varint(out, r.start);
             put_varint(out, r.count as u64);
             put_varint(out, r.vertices as u64);
@@ -375,10 +404,18 @@ fn working_set(count: u64, vertices: u64, o: &super::TileOptions) -> u64 {
     count * READ_PER_FEATURE + vertices * READ_PER_VERTEX + kept * MAKE_PER_FEATURE + make_vertices
 }
 
+enum LayoutData<'a> {
+    Single(&'a [u8]),
+    Chunks {
+        spool: &'a Spool,
+        chunks: &'a [Place],
+    },
+}
+
 /// An input's runs and features, ready to read.
 struct Layout<'a> {
     runs: Vec<Run>,
-    data: &'a [u8],
+    data: LayoutData<'a>,
     shift: u32,
 }
 
@@ -397,18 +434,16 @@ impl Layout<'_> {
     }
 
     fn cursor(&self, runs: std::ops::Range<usize>) -> Cursor<'_> {
-        let pos = self
-            .runs
-            .get(runs.start)
-            .map(|r| r.start as usize)
-            .unwrap_or(0);
         Cursor {
             layout: self,
-            run: runs.start,
+            first_run: runs.start,
+            next_run: runs.start,
             end: runs.end,
-            left: self.runs.get(runs.start).map(|r| r.count).unwrap_or(0),
-            pos,
+            left: 0,
+            pos: 0,
             base: 0,
+            loaded_chunk: u32::MAX,
+            chunk_buf: Vec::new(),
         }
     }
 }
@@ -422,29 +457,68 @@ fn get_zigzag(data: &[u8], pos: &mut usize) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 
-/// Stores the inputs in `spool`, in one piece.
+/// Stores the inputs in `spool`: small inputs as one packed piece so they park
+/// into 40-byte `Parked` slots, and large/streamed inputs as their list of
+/// chunks in `spool` without copying or touching `manby-memory`.
 pub fn store_inputs(inputs: &mut [TileInput], spool: &Arc<Spool>) -> crate::Result<()> {
     if inputs.is_empty() {
         return Ok(());
     }
     for t in inputs.iter_mut() {
-        let parts = std::mem::take(&mut t.parts);
-        if parts.iter().any(|p| p.in_file()) {
-            // already out of memory: kept there, in one piece
-            let mut data = Buf::with_capacity(parts.iter().map(|p| p.len()).sum());
-            for p in &parts {
-                data.extend_from_slice(p);
+        let pending = std::mem::take(&mut t.pending);
+        let any_chunked = pending.iter().any(|p| !p.chunks.is_empty());
+        let tail_bytes: usize = pending.iter().map(|p| p.data.len()).sum();
+        if !any_chunked && tail_bytes < CHILD_SINGLE_MAX {
+            let mut runs = Vec::with_capacity(pending.iter().map(|p| p.runs.len()).sum());
+            let mut off = 0u64;
+            for p in &pending {
+                for &(mut r) in &p.runs {
+                    r.chunk = 0;
+                    r.start += off;
+                    runs.push(r);
+                }
+                off += p.data.len() as u64;
             }
-            t.data = Stored::Mem(data);
-            continue;
+            let mut header = Vec::new();
+            TileInput::encode_runs(&runs, &mut header);
+            let mut pieces: Vec<&[u8]> = Vec::with_capacity(pending.len() + 1);
+            pieces.push(&header);
+            for p in &pending {
+                if !p.data.is_empty() {
+                    pieces.push(&p.data);
+                }
+            }
+            t.data = InputData::Single(spool.store_parts(&pieces)?);
+            t.runs.clear();
+        } else {
+            let mut chunks = Vec::with_capacity(
+                pending
+                    .iter()
+                    .map(|p| p.chunks.len() + usize::from(!p.data.is_empty()))
+                    .sum(),
+            );
+            let mut runs = Vec::with_capacity(pending.iter().map(|p| p.runs.len()).sum());
+            for p in pending {
+                let base_chunk = chunks.len() as u32;
+                chunks.extend(p.chunks);
+                if !p.data.is_empty() {
+                    let place = spool
+                        .store(&p.data)?
+                        .place_in(spool)
+                        .expect("stored in spool");
+                    chunks.push(place);
+                }
+                for mut r in p.runs {
+                    r.chunk += base_chunk;
+                    runs.push(r);
+                }
+            }
+            t.data = InputData::Chunks {
+                spool: spool.clone(),
+                chunks,
+            };
+            t.runs = runs;
         }
-        let mut header = Vec::new();
-        t.encode_runs(&mut header);
-        let mut pieces: Vec<&[u8]> = vec![&header];
-        pieces.extend(parts.iter().map(|p| &p[..]));
-        t.data = spool.store_parts(&pieces)?;
-        t.runs = Vec::new();
-        drop(parts);
         crate::buf::relieve();
     }
     Ok(())
@@ -453,17 +527,20 @@ pub fn store_inputs(inputs: &mut [TileInput], spool: &Arc<Spool>) -> crate::Resu
 /// Reads the features of some runs of a tile input in order.
 struct Cursor<'a> {
     layout: &'a Layout<'a>,
-    run: usize,
+    first_run: usize,
+    next_run: usize,
     end: usize,
     left: u32,
     pos: usize,
     base: u32,
+    loaded_chunk: u32,
+    chunk_buf: Vec<u8>,
 }
 
 impl Cursor<'_> {
     /// The feature before the first run.
     fn prev(&self) -> Option<u32> {
-        match self.layout.runs.get(self.run).map(|r| r.prev) {
+        match self.layout.runs.get(self.first_run).map(|r| r.prev) {
             Some(NO_FEATURE) | None => None,
             Some(p) => Some(p),
         }
@@ -471,19 +548,32 @@ impl Cursor<'_> {
 
     /// The next feature: its store index and gap. Its geometry goes into
     /// `geometry`, and the bounds of its points into `bbox`.
-    fn next(&mut self, geometry: &mut DrawVec, bbox: &mut [i64; 4]) -> Option<(u32, u64)> {
+    fn next(
+        &mut self,
+        geometry: &mut DrawVec,
+        bbox: &mut [i64; 4],
+    ) -> crate::Result<Option<(u32, u64)>> {
         while self.left == 0 {
-            self.run += 1;
-            if self.run >= self.end {
-                return None;
+            if self.next_run >= self.end {
+                return Ok(None);
             }
-            let r = self.layout.runs[self.run];
+            let r = self.layout.runs[self.next_run];
+            self.next_run += 1;
             self.left = r.count;
             self.pos = r.start as usize;
             self.base = 0;
+            if let LayoutData::Chunks { spool, chunks } = self.layout.data
+                && r.chunk != self.loaded_chunk
+            {
+                chunks[r.chunk as usize].read_into(spool, 0, &mut self.chunk_buf)?;
+                self.loaded_chunk = r.chunk;
+            }
         }
         self.left -= 1;
-        let data = self.layout.data;
+        let data = match self.layout.data {
+            LayoutData::Single(b) => b,
+            LayoutData::Chunks { .. } => &self.chunk_buf,
+        };
         let shift = self.layout.shift;
         let fi = (self.base as i64 + get_zigzag(data, &mut self.pos)) as u32;
         self.base = fi;
@@ -508,7 +598,7 @@ impl Cursor<'_> {
                 geometry.push(Draw::new(op, 0, 0));
             }
         }
-        Some((fi, gap))
+        Ok(Some((fi, gap)))
     }
 }
 
@@ -519,7 +609,12 @@ pub struct Cand {
     pub dropped: i32,
     pub geom_start: u64,
     pub geom_len: u32,
+    /// Rate-dropped points elided immediately before this candidate so low zooms
+    /// do not materialize millions of candidates that `make_tile` skips.
+    pub elided_before: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<Cand>() == 24);
 
 /// Whether making a tile at zoom `z` looks at the candidates' gaps: only
 /// the densest-as-needed options do, and clustering only where it does not
@@ -574,6 +669,10 @@ pub struct ReadTile {
     pub original_features: i64,
     pub unclipped_features: i64,
     pub minzoom_feature_pending: bool,
+    /// Rate-dropped points elided after the last candidate.
+    pub elided_tail: u64,
+    /// Whether any elided point had `feature_minzoom > z + 1` (for `-at`).
+    pub elided_dropping_by_rate: bool,
     /// The inputs of the tiles at the next zoom written, in tile order.
     pub children: Vec<TileInput>,
     pub skip_unless_dropping: bool,
@@ -792,7 +891,10 @@ pub struct ReadParams {
 struct ChildPart {
     x: u32,
     y: u32,
-    data: Buf<u8>,
+    /// Chunks already flushed into `child_spool` (empty for small tiles).
+    chunks: Vec<Place>,
+    /// Unflushed tail bytes (bounded heap buffer, never `manby-memory`).
+    data: Vec<u8>,
     runs: Vec<Run>,
     count: usize,
     vertices: u64,
@@ -812,6 +914,8 @@ struct ChunkOut {
     original_features: i64,
     unclipped_features: i64,
     minzoom_feature_pending: bool,
+    elided_tail: u64,
+    elided_dropping_by_rate: bool,
 }
 
 /// Reads one tile. `complexity` is the `-at` estimate if an earlier read
@@ -821,16 +925,20 @@ pub fn read_tile(
     input: &TileInput,
     rp: &ReadParams,
     complexity: Option<i64>,
+    child_spool: Option<&Arc<Spool>>,
 ) -> crate::Result<ReadTile> {
-    let bytes = input.data.load_sequential()?;
-    let layout = input.layout(&bytes);
+    let loaded = match &input.data {
+        InputData::Single(stored) => Some(stored.load_sequential()?),
+        InputData::Chunks { .. } => None,
+    };
+    let layout = input.layout(loaded.as_deref());
     let complexity = match input.complexity.or(complexity) {
         Some(c) => c,
-        None if ctx.o.a(A_VARIABLE_DEPTH_PYRAMID) => stream_complexity(ctx, input, &layout),
+        None if ctx.o.a(A_VARIABLE_DEPTH_PYRAMID) => stream_complexity(ctx, input, &layout)?,
         None => 0,
     };
 
-    let chunks: Vec<ChunkOut> = if input.root {
+    let chunk_results: Vec<crate::Result<ChunkOut>> = if input.root {
         let groups = split_by_weight(
             ctx.store
                 .features
@@ -841,7 +949,13 @@ pub fn read_tile(
         par_ranges(&ctx.helpers, groups.len(), 1, |r| {
             let (range, weight) = groups[r.start].clone();
             let vertices = weight - range.len() as u64 * FEATURE_WEIGHT;
-            read_chunk(ctx, input, Source::Root(range, vertices as usize), rp)
+            read_chunk(
+                ctx,
+                input,
+                Source::Root(range, vertices as usize),
+                rp,
+                child_spool,
+            )
         })
     } else {
         let groups = layout.groups(ctx.helpers.width());
@@ -852,9 +966,11 @@ pub fn read_tile(
                 input,
                 Source::Runs(&layout, groups[r.start].clone()),
                 rp,
+                child_spool,
             )
         })
     };
+    let chunks: Vec<ChunkOut> = chunk_results.into_iter().collect::<crate::Result<_>>()?;
 
     let mut out = ReadTile {
         z: input.z,
@@ -870,6 +986,8 @@ pub fn read_tile(
         original_features: 0,
         unclipped_features: 0,
         minzoom_feature_pending: false,
+        elided_tail: 0,
+        elided_dropping_by_rate: false,
         children: Vec::new(),
         skip_unless_dropping: input.skip_unless_dropping,
         complexity,
@@ -887,6 +1005,8 @@ pub fn read_tile(
         out.original_features = c.original_features;
         out.unclipped_features = c.unclipped_features;
         out.minzoom_feature_pending = c.minzoom_feature_pending;
+        out.elided_tail = c.elided_tail;
+        out.elided_dropping_by_rate = c.elided_dropping_by_rate;
         out.children = c
             .children
             .into_iter()
@@ -898,10 +1018,16 @@ pub fn read_tile(
             .collect();
     } else {
         let mut children: Vec<TileInput> = Vec::new();
+        let mut carry_elided = 0u64;
         for mut c in chunks {
             let goff = out.geom.len() as u64;
             let eoff = out.edges.len() as u32;
             let aoff = out.attr_lists.len() as u32;
+            if carry_elided > 0 && !c.cands.is_empty() {
+                let add = carry_elided.min((u32::MAX - c.cands[0].elided_before) as u64);
+                c.cands[0].elided_before += add as u32;
+                carry_elided -= add;
+            }
             for cand in c.cands.iter_mut() {
                 cand.geom_start += goff;
             }
@@ -920,6 +1046,8 @@ pub fn read_tile(
             out.original_features += c.original_features;
             out.unclipped_features += c.unclipped_features;
             out.minzoom_feature_pending |= c.minzoom_feature_pending;
+            out.elided_dropping_by_rate |= c.elided_dropping_by_rate;
+            carry_elided += c.elided_tail;
 
             for p in c.children {
                 let pos = children.binary_search_by(|t| (t.x, t.y).cmp(&(p.x, p.y)));
@@ -933,6 +1061,7 @@ pub fn read_tile(
                 children[i].append(p);
             }
         }
+        out.elided_tail = carry_elided;
         out.children = children;
     }
 
@@ -955,7 +1084,7 @@ fn child_shift(ctx: &Ctx<'_>, nextzoom: i32) -> u32 {
 /// bytes its parent wrote for it into the temporary file before the end
 /// marker, the features compressed. Counting stops once the size is too big
 /// for the tile to try to stop early, since then the exact size does not matter.
-fn stream_complexity(ctx: &Ctx<'_>, input: &TileInput, layout: &Layout<'_>) -> i64 {
+fn stream_complexity(ctx: &Ctx<'_>, input: &TileInput, layout: &Layout<'_>) -> crate::Result<i64> {
     let o = ctx.o;
     let store = ctx.store;
     let gs = o.geometry_scale;
@@ -996,7 +1125,7 @@ fn stream_complexity(ctx: &Ctx<'_>, input: &TileInput, layout: &Layout<'_>) -> i
     let mut bbox = [0i64; 4];
     loop {
         geom.clear();
-        let Some((fi, gap)) = cursor.next(&mut geom, &mut bbox) else {
+        let Some((fi, gap)) = cursor.next(&mut geom, &mut bbox)? else {
             break;
         };
         let f = &store.features[fi as usize];
@@ -1066,12 +1195,12 @@ fn stream_complexity(ctx: &Ctx<'_>, input: &TileInput, layout: &Layout<'_>) -> i
             pending.clear();
             let c = base + zs.total_out() as i64;
             if enough(c) {
-                return c;
+                return Ok(c);
             }
         }
     }
     deflate(&mut zs, &pending);
-    base + zs.total_out() as i64
+    Ok(base + zs.total_out() as i64)
 }
 
 /// The multiplier and drop-rate decisions of `next_feature`, which depend on
@@ -1139,7 +1268,13 @@ enum Source<'a> {
     Runs(&'a Layout<'a>, std::ops::Range<usize>),
 }
 
-fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadParams) -> ChunkOut {
+fn read_chunk(
+    ctx: &Ctx<'_>,
+    input: &TileInput,
+    source: Source<'_>,
+    rp: &ReadParams,
+    child_spool: Option<&Arc<Spool>>,
+) -> crate::Result<ChunkOut> {
     let o = ctx.o;
     let store = ctx.store;
     let z = input.z;
@@ -1150,6 +1285,26 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
     // shared nodes and attribute filters need more about each candidate
     let extras = o.p(P_SIMPLIFY_SHARED_NODES) || ctx.filter.is_some();
     let gaps = needs_gaps(o, z);
+    // At zooms below `basezoom` on a single-layer store without point
+    // multipliers, accumulation, extent-based dropping, or prefiltering,
+    // rate-dropped points after the first non-empty point in a chunk can be
+    // counted without storing `Cand`, `gap`, or packed geometry.
+    let can_elide_points = z >= o.minzoom
+        && z < o.basezoom
+        && store.layers.len() == 1
+        && o.retain_points_multiplier == 1
+        && o.preserve_multiplier_density_threshold == 0
+        && !o.accumulates()
+        && o.prefilter.is_none()
+        && !o.a(A_DROP_SMALLEST_AS_NEEDED)
+        && !o.a(A_COALESCE_SMALLEST_AS_NEEDED)
+        && !o
+            .order_by
+            .iter()
+            .any(|f| f.name == tippecanoe::globals::ORDER_BY_SIZE)
+        && o.drop_by_attribute.as_deref() != Some(tippecanoe::globals::ORDER_BY_SIZE)
+        && o.limit_tile_feature_count == 0
+        && o.limit_tile_feature_count_at_maxzoom == 0;
     let mut out = ChunkOut {
         cands: Buf::new(),
         gaps: Buf::new(),
@@ -1161,10 +1316,13 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
         original_features: 0,
         unclipped_features: 0,
         minzoom_feature_pending: false,
+        elided_tail: 0,
+        elided_dropping_by_rate: false,
     };
 
-    // room for every feature and vertex, so that nothing grows by copying;
-    // below minzoom no candidates are kept, only children are written.
+    // room for the expected surviving features and vertices, so that nothing
+    // grows by copying while avoiding gigabytes of unused reservation at low
+    // zooms where most points are rate-dropped.
     if z >= o.minzoom {
         let (features, vertices) = match &source {
             Source::Root(r, vertices) => (r.len(), *vertices),
@@ -1172,11 +1330,27 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
                 (f + run.count as usize, v + run.vertices as usize)
             }),
         };
-        out.cands.reserve(features);
+        let (res_features, res_vertices) = if can_elide_points && o.droprate > 1.0 {
+            let l = &store.layers[0].entry;
+            let pts = l.points as f64;
+            let non_pts = (l.lines + l.polygons) as f64;
+            let total = (pts + non_pts).max(1.0);
+            let keep_pts = pts / o.droprate.powi((o.basezoom - z).max(0));
+            let frac = ((non_pts + keep_pts) / total * 1.15).clamp(0.01, 1.0);
+            let rf = ((features as f64 * frac).ceil() as usize)
+                .max(64)
+                .min(features);
+            let dropped_pts = (features.saturating_sub(rf)).min(vertices);
+            let rv = vertices.saturating_sub(dropped_pts);
+            (rf, rv)
+        } else {
+            (features, vertices)
+        };
+        out.cands.reserve(res_features);
         if gaps {
-            out.gaps.reserve(features);
+            out.gaps.reserve(res_features);
         }
-        out.geom.reserve(features, vertices);
+        out.geom.reserve(res_features, res_vertices);
     }
 
     let (mut root, mut cursor) = match source {
@@ -1200,9 +1374,12 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
         (0, 0)
     };
 
+    let root_geom = input.root.then(|| store.geometry.read());
     let mut geometry = DrawVec::new();
     let mut edge_nodes = DrawVec::new();
     let mut pack_scratch = Vec::new();
+    let mut seen_point = false;
+    let mut pending_elided = 0u32;
 
     let mut n = 0u32;
     loop {
@@ -1218,7 +1395,7 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
             };
             (i as u32, 0)
         } else {
-            match cursor.as_mut().unwrap().next(&mut geometry, &mut bbox) {
+            match cursor.as_mut().unwrap().next(&mut geometry, &mut bbox)? {
                 Some(next) => next,
                 None => break,
             }
@@ -1226,7 +1403,12 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
         let f = &store.features[fi as usize];
 
         if input.root {
-            store.geometry_into(f, &mut geometry);
+            root_geom.as_ref().unwrap().decode(
+                f.geom_start,
+                f.geom_len,
+                store.geometry_scale,
+                &mut geometry,
+            );
             bbox = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
             for d in geometry.iter_mut() {
                 if d.op == VT_MOVETO || d.op == VT_LINETO {
@@ -1296,9 +1478,10 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
                 ty,
                 rp,
                 aligned,
+                child_spool,
                 &mut pack_scratch,
                 &mut out.children,
-            );
+            )?;
         }
 
         if z < o.minzoom {
@@ -1327,6 +1510,27 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
             }
         }
 
+        if can_elide_points
+            && seen_point
+            && f.t as i32 == VT_POINT
+            && f.tippecanoe_minzoom == -1
+            && !geometry.is_empty()
+            && pending_elided < u32::MAX
+        {
+            let feature_minzoom =
+                f.feature_minzoom as f64 - (bit_reverse(f.index() >> 2) as f64 / TWO_TO_THE_64);
+            if (z as f64) < feature_minzoom {
+                pending_elided += 1;
+                if f.feature_minzoom as i32 > z + 1 {
+                    out.elided_dropping_by_rate = true;
+                }
+                continue;
+            }
+        }
+        if can_elide_points && f.t as i32 == VT_POINT && !geometry.is_empty() {
+            seen_point = true;
+        }
+
         let geom_start = out.geom.len() as u64;
         out.geom.extend(&geometry, &mut pack_scratch);
         let edge_start = out.edges.len() as u32;
@@ -1337,6 +1541,7 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
             dropped: FEATURE_DROPPED,
             geom_start,
             geom_len: geometry.len() as u32,
+            elided_before: std::mem::take(&mut pending_elided),
         });
         if gaps {
             out.gaps.push(gap);
@@ -1351,8 +1556,9 @@ fn read_chunk(ctx: &Ctx<'_>, input: &TileInput, source: Source<'_>, rp: &ReadPar
         }
     }
 
+    out.elided_tail = u64::from(pending_elided);
     out.children.sort_by_key(|p| (p.x, p.y));
-    out
+    Ok(out)
 }
 
 /// Evaluates the `-j` filter. `None` if the feature is filtered out,
@@ -1422,7 +1628,7 @@ fn filter_feature(
             .feature_attrs(f)
             .iter()
             .filter(|a| {
-                !ctx.value_null[a.value as usize]
+                !ctx.store.values.is_null(a.value)
                     && !exclude_attributes.contains(&store.keys[a.key as usize])
             })
             .copied()
@@ -1533,15 +1739,16 @@ fn rewrite(
     ty: u32,
     rp: &ReadParams,
     aligned: bool,
+    child_spool: Option<&Arc<Spool>>,
     scratch: &mut Vec<u8>,
     children: &mut Vec<ChildPart>,
-) {
+) -> crate::Result<()> {
     let o = ctx.o;
     let nextzoom = rp.nextzoom;
     if geometry.is_empty()
         || !(nextzoom <= rp.maxzoom || o.a(A_EXTEND_ZOOMS) || rp.extend_zooms_max > 0)
     {
-        return;
+        return Ok(());
     }
 
     let buffer = o.buffer;
@@ -1593,7 +1800,8 @@ fn rewrite(
                     children.push(ChildPart {
                         x: cx,
                         y: cy,
-                        data: Buf::new(),
+                        chunks: Vec::new(),
+                        data: Vec::new(),
                         runs: Vec::new(),
                         count: 0,
                         vertices: 0,
@@ -1609,7 +1817,18 @@ fn rewrite(
                 .last()
                 .is_none_or(|r| r.count >= RUN || r.vertices >= RUN_VERTICES)
             {
+                if part.data.len() >= CHILD_FLUSH_BYTES
+                    && let Some(spool) = child_spool
+                {
+                    let place = spool
+                        .store(&part.data)?
+                        .place_in(spool)
+                        .expect("stored in child spool");
+                    part.chunks.push(place);
+                    part.data.clear();
+                }
                 part.runs.push(Run {
+                    chunk: part.chunks.len() as u32,
                     start: part.data.len() as u64,
                     count: 0,
                     vertices: 0,
@@ -1667,4 +1886,5 @@ fn rewrite(
         }
         xo += 1;
     }
+    Ok(())
 }

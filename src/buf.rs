@@ -21,18 +21,33 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Instant;
 
 /// Vectors smaller than this always take heap memory.
 const FILE_MIN: usize = 64 << 10;
+/// Maximum untrimmable heap held by large `Buf`s before new/settled buffers
+/// spill to the pager file. Keeps small runs entirely on heap while avoiding
+/// multi-GB untrimmable `RssAnon` pinning on 32–64 GiB hosts.
+const HEAP_CAP_MAX: u64 = 256 << 20;
+/// Maximum slice per `pwrite` call when writing buffers sequentially to the
+/// pager file.
+#[cfg(unix)]
+const PWRITE_CHUNK: usize = 16 << 20;
 /// File regions are multiples of this.
 const GRANULE: usize = 1 << 16;
+/// Maximum slice trimmed in one `madvise`/`mmap` step so giant multi-GB
+/// buffers (`store.features`, `store.attrs`, `store.geometry`) are swept
+/// round-robin instead of evicting the entire hot working set at once.
+const TRIM_CHUNK: usize = 32 << 20;
 const PAGER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
 /// Pause after a full trim sweep that could not bring memory under budget,
 /// so workers do not serialize on useless trims when untrimmable heap dominates.
 const COOLDOWN_MS: u64 = 50;
 const COOLDOWN_STUCK_MS: u64 = 100;
+/// Shorter backoff when file-backed pages are still heavily resident and
+/// workers are actively refaulting them past budget.
+const COOLDOWN_ACTIVE_MS: u64 = 10;
 
 struct Pager {
     budget: AtomicU64,
@@ -55,14 +70,15 @@ fn now_ms() -> u64 {
 
 struct PagerState {
     dir: Option<PathBuf>,
-    file: Option<File>,
+    file: Option<Arc<File>>,
     failed: bool,
     /// The file's end: regions are never reused, and freed ones become holes.
     next: u64,
     /// Mapped regions by address: their offset in the file and length.
     regions: BTreeMap<usize, (u64, usize)>,
-    /// Where the next trim starts.
+    /// Where the next trim starts: region address and byte offset within it.
     cursor: usize,
+    cursor_off: usize,
     mapped: u64,
 }
 
@@ -79,6 +95,7 @@ static PAGER: Pager = Pager {
         next: 0,
         regions: BTreeMap::new(),
         cursor: 0,
+        cursor_off: 0,
         mapped: 0,
     }),
     started: Once::new(),
@@ -90,6 +107,11 @@ pub fn set_budget(budget: u64, dir: &Path) {
     PAGER.state.lock().unwrap().dir = Some(dir.to_path_buf());
     PAGER.budget.store(budget, Relaxed);
     PAGER.cooldown_until_ms.store(0, Relaxed);
+}
+
+/// The active memory budget in bytes (`u64::MAX` when unbounded).
+pub fn budget() -> u64 {
+    PAGER.budget.load(Relaxed)
 }
 
 /// What the file holds and how often the pager took its pages out of
@@ -129,14 +151,19 @@ pub fn on_heap<R>(f: impl FnOnce() -> R) -> R {
 
 fn place_in_file(bytes: usize) -> bool {
     let budget = PAGER.budget.load(Relaxed);
+    let heap_cap = (budget / 8).min(HEAP_CAP_MAX);
     !cfg!(target_family = "wasm")
         && bytes >= FILE_MIN
         && budget != u64::MAX
-        && PAGER.heap.load(Relaxed) + bytes as u64 > budget / 8
+        && PAGER.heap.load(Relaxed) + bytes as u64 > heap_cap
         && !ON_HEAP.get()
 }
 
-fn file_alloc(bytes: usize) -> Option<NonNull<u8>> {
+/// Reserves a contiguous `[off, off + aligned)` range in the pager file
+/// without mapping it yet, so callers can populate it sequentially via `pwrite`
+/// outside the pager lock (zero `page_mkwrite` faults and zero `RssFile`
+/// charge until read).
+fn file_reserve(bytes: usize) -> Option<(Arc<File>, u64, usize)> {
     let len = bytes.next_multiple_of(GRANULE);
     let mut s = PAGER.state.lock().unwrap();
     if s.failed {
@@ -148,7 +175,7 @@ fn file_alloc(bytes: usize) -> Option<NonNull<u8>> {
             .clone()
             .unwrap_or_else(|| PathBuf::from(tippecanoe::platform::default_tmpdir()));
         match crate::mem::create_unlinked(&dir, "memory") {
-            Ok(f) => s.file = Some(f),
+            Ok(f) => s.file = Some(Arc::new(f)),
             Err(e) => {
                 eprintln!("Warning: keeping everything in memory: {}", e);
                 s.failed = true;
@@ -160,26 +187,134 @@ fn file_alloc(bytes: usize) -> Option<NonNull<u8>> {
         });
     }
     let off = s.next;
-    let file = s.file.as_ref().unwrap();
+    let file = s.file.as_ref().unwrap().clone();
     if let Err(e) = file.set_len(off + len as u64) {
         eprintln!("Warning: keeping everything in memory: {}", e);
         s.failed = true;
         return None;
     }
-    let Some(p) = map_region(file, off, len) else {
-        eprintln!(
-            "Warning: keeping everything in memory: failed to map {} bytes of temporary file ({})",
-            len,
-            std::io::Error::last_os_error()
-        );
-        s.failed = true;
-        return None;
-    };
     s.next += len as u64;
+    Some((file, off, len))
+}
+
+fn file_abort_reserve(file: &File, off: u64, len: usize, err: &str) {
+    eprintln!("Warning: keeping everything in memory: {}", err);
+    punch_hole(file, off, len);
+    PAGER.state.lock().unwrap().failed = true;
+}
+
+fn file_finish_map(file: &File, off: u64, len: usize) -> Option<NonNull<u8>> {
+    let p = map_region(file, off, len)?;
+    let mut s = PAGER.state.lock().unwrap();
     s.mapped += len as u64;
     s.regions.insert(p as usize, (off, len));
     PAGER.mapping.store(true, Relaxed);
     NonNull::new(p as *mut u8)
+}
+
+fn map_error(len: usize) -> String {
+    format!(
+        "failed to map {} bytes of temporary file ({})",
+        len,
+        std::io::Error::last_os_error()
+    )
+}
+
+#[cfg(unix)]
+unsafe fn write_raw_at(
+    file: &File,
+    mut off: u64,
+    mut ptr: *const u8,
+    mut len: usize,
+) -> std::io::Result<()> {
+    let fd = file.as_raw_fd();
+    while len > 0 {
+        let chunk = len.min(PWRITE_CHUNK);
+        // SAFETY: caller guarantees `ptr..ptr + len` is readable memory; passing
+        // a raw pointer to `pwrite(2)` avoids creating `&[u8]` over struct padding.
+        let n = unsafe { libc::pwrite(fd, ptr as *const libc::c_void, chunk, off as libc::off_t) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "pwrite returned 0",
+            ));
+        }
+        let written = n as usize;
+        // SAFETY: `written <= chunk <= len`.
+        ptr = unsafe { ptr.add(written) };
+        off += written as u64;
+        len -= written;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+unsafe fn read_raw_at(
+    file: &File,
+    mut off: u64,
+    mut ptr: *mut u8,
+    mut len: usize,
+) -> std::io::Result<()> {
+    let fd = file.as_raw_fd();
+    while len > 0 {
+        let chunk = len.min(PWRITE_CHUNK);
+        // SAFETY: caller guarantees `ptr..ptr + len` is writable memory.
+        let n = unsafe { libc::pread(fd, ptr as *mut libc::c_void, chunk, off as libc::off_t) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "pread returned 0",
+            ));
+        }
+        let read = n as usize;
+        // SAFETY: `read <= chunk <= len`.
+        ptr = unsafe { ptr.add(read) };
+        off += read as u64;
+        len -= read;
+    }
+    Ok(())
+}
+
+fn file_alloc(bytes: usize) -> Option<NonNull<u8>> {
+    let (file, off, len) = file_reserve(bytes)?;
+    let p = file_finish_map(&file, off, len);
+    if p.is_none() {
+        file_abort_reserve(&file, off, len, &map_error(len));
+    }
+    p
+}
+
+#[cfg(unix)]
+unsafe fn file_alloc_from(
+    cap_bytes: usize,
+    src_ptr: *const u8,
+    init_bytes: usize,
+) -> Option<NonNull<u8>> {
+    let (file, off, len) = file_reserve(cap_bytes)?;
+    // SAFETY: forwarded from caller.
+    if let Err(e) = unsafe { write_raw_at(&file, off, src_ptr, init_bytes) } {
+        file_abort_reserve(&file, off, len, &e.to_string());
+        return None;
+    }
+    let p = file_finish_map(&file, off, len);
+    if p.is_none() {
+        file_abort_reserve(&file, off, len, &map_error(len));
+    }
+    p
 }
 
 fn file_free(p: *mut u8) {
@@ -187,6 +322,9 @@ fn file_free(p: *mut u8) {
     let Some((off, len)) = s.regions.remove(&(p as usize)) else {
         return;
     };
+    if s.cursor == p as usize {
+        s.cursor_off = 0;
+    }
     s.mapped -= len as u64;
     unmap_region(p, len);
     if let Some(f) = &s.file {
@@ -340,13 +478,18 @@ pub fn relieve() {
             PAGER.cooldown_until_ms.store(now + COOLDOWN_MS, Relaxed);
             return;
         }
-        let reached_target = trim_locked(&mut s, budget / 2, trimmable_floor);
+        let reached_target = trim_locked(&mut s, budget / 8 * 5, trimmable_floor);
         if !reached_target
             && let Some(after) = crate::mem::memory_use()
             && after.total > budget / 8 * 7
         {
             let freed = before.total.saturating_sub(after.total);
-            let pause = if freed < (4 << 20) {
+            let heap_dominated = after.trimmable.is_some_and(|f| f <= trimmable_floor);
+            let pause = if heap_dominated {
+                COOLDOWN_STUCK_MS
+            } else if after.trimmable.is_some_and(|f| f > budget / 4) {
+                COOLDOWN_ACTIVE_MS
+            } else if freed < (4 << 20) {
                 COOLDOWN_STUCK_MS
             } else {
                 COOLDOWN_MS
@@ -361,61 +504,88 @@ pub fn trim() {
     trim_locked(&mut PAGER.state.lock().unwrap(), 0, 0);
 }
 
+fn trim_slice(f: &File, addr: usize, off: u64, len: usize) {
+    // SAFETY: the range lies inside a live shared mapping of the file; on Linux
+    // MADV_DONTNEED drops the PTEs under a read mmap_lock while keeping the
+    // file's pages intact, and on other Unixes MAP_FIXED replaces the slice
+    // with the same file range (both `addr` and `off` are `GRANULE`-aligned).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = (f, off);
+        libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    unsafe {
+        libc::mmap(
+            addr as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            f.as_raw_fd(),
+            off as libc::off_t,
+        );
+    }
+    // SAFETY: unlocking pages that are not locked takes them out of the
+    // working set; the view and its contents stay as they are.
+    #[cfg(windows)]
+    unsafe {
+        let _ = (f, off);
+        windows_sys::Win32::System::Memory::VirtualUnlock(addr as *const libc::c_void, len);
+    }
+}
+
 /// Maps file regions afresh (or advises them unneeded on Linux), going round
-/// them from where the last trim stopped, until memory is down to `target` or
-/// file-backed resident memory is down to `trimmable_floor`. Returns whether
-/// the stop condition was reached before exhausting all regions.
+/// them in bounded `TRIM_CHUNK` slices from where the last trim stopped, until
+/// memory is down to `target` or file-backed resident memory is down to
+/// `trimmable_floor`. Returns whether the stop condition was reached before
+/// exhausting all regions.
 fn trim_locked(s: &mut PagerState, target: u64, trimmable_floor: u64) -> bool {
     let Some(f) = &s.file else { return true };
     let from = s.cursor;
-    let mut last = None;
+    let start_off = s.cursor_off;
+    let mut next_cursor: Option<(usize, usize)> = None;
     let mut reached = false;
-    for (k, (&addr, &(off, len))) in s
-        .regions
-        .range(from..)
-        .chain(s.regions.range(..from))
-        .enumerate()
-    {
-        // SAFETY: the range is a live shared mapping of the file; on Linux
-        // MADV_DONTNEED drops the PTEs under a read mmap_lock while keeping
-        // the file's pages intact, and on other Unixes MAP_FIXED replaces the
-        // mapping with the same file range.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let _ = (f, off);
-            libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED);
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        unsafe {
-            libc::mmap(
-                addr as *mut libc::c_void,
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                f.as_raw_fd(),
-                off as libc::off_t,
-            );
-        }
-        // SAFETY: unlocking pages that are not locked takes them out of the
-        // working set; the view and its contents stay as they are.
-        #[cfg(windows)]
-        unsafe {
-            let _ = (f, off);
-            windows_sys::Win32::System::Memory::VirtualUnlock(addr as *const libc::c_void, len);
-        }
-        last = Some(addr);
-        if target > 0
-            && k % 4 == 3
+    let mut since_check_bytes = 0usize;
+    let mut since_check_ops = 0usize;
+
+    let done_check = |target: u64, trimmable_floor: u64| -> bool {
+        target > 0
             && crate::mem::memory_use().is_some_and(|m| {
                 m.total <= target || m.trimmable.is_some_and(|f| f <= trimmable_floor)
             })
-        {
-            reached = true;
-            break;
+    };
+
+    'outer: for (&addr, &(off, len)) in s.regions.range(from..).chain(s.regions.range(..from)) {
+        let mut pos = if target > 0 && addr == from && start_off < len {
+            start_off
+        } else {
+            0
+        };
+        let step = if target > 0 { TRIM_CHUNK } else { len };
+        while pos < len {
+            let chunk = (len - pos).min(step);
+            trim_slice(f, addr + pos, off + pos as u64, chunk);
+            pos += chunk;
+            if pos < len {
+                next_cursor = Some((addr, pos));
+            } else {
+                next_cursor = Some((addr.saturating_add(1), 0));
+            }
+            since_check_bytes += chunk;
+            since_check_ops += 1;
+            if target > 0 && (since_check_bytes >= TRIM_CHUNK || since_check_ops >= 16) {
+                since_check_bytes = 0;
+                since_check_ops = 0;
+                if done_check(target, trimmable_floor) {
+                    reached = true;
+                    break 'outer;
+                }
+            }
         }
     }
-    if let Some(a) = last {
-        s.cursor = a + 1;
+    if let Some((a, o)) = next_cursor {
+        s.cursor = a;
+        s.cursor_off = o;
     }
     PAGER.trims.fetch_add(1, Relaxed);
     reached
@@ -635,6 +805,23 @@ impl<T> Buf<T> {
             self.cap = cap;
             return;
         }
+        #[cfg(unix)]
+        if to_file && self.kind != Kind::File && self.len > 0 {
+            // Write initialized data sequentially via `pwrite` before `mmap`
+            // so moving heap -> file creates a single contiguous extent, avoids
+            // per-page `page_mkwrite` faults, and leaves `RssFile` at 0 until read.
+            // SAFETY: `self.ptr..self.ptr + self.len` holds initialized `T` with
+            // `!needs_drop::<T>()`.
+            if let Some(p) =
+                unsafe { file_alloc_from(bytes, self.ptr.as_ptr() as *const u8, self.len * size) }
+            {
+                release::<T>(self.ptr, self.cap, self.kind);
+                self.ptr = p.cast();
+                self.cap = cap;
+                self.kind = Kind::File;
+                return;
+            }
+        }
         let (p, kind) = allocate::<T>(cap, to_file);
         // SAFETY: both hold at least len elements and do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), p.as_ptr(), self.len) };
@@ -823,6 +1010,206 @@ impl<'a, T> IntoIterator for &'a mut Buf<T> {
     type IntoIter = std::slice::IterMut<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.as_mut_slice().iter_mut()
+    }
+}
+
+/// Builds a fixed-length `Buf<T>` by writing contiguous chunks sequentially.
+///
+/// When the buffer belongs in the pager file (on Unix), chunks are written via
+/// `pwrite` into a reserved unmapped range and mapped only in `finish()`. That
+/// eliminates concurrent random `MAP_SHARED` `page_mkwrite` storms (which cause
+/// severe write amplification on CoW filesystems like btrfs) and keeps
+/// `RssFile` at zero while the buffer is being constructed.
+pub struct FileBufWriter<T> {
+    len: usize,
+    inner: WriterInner<T>,
+}
+
+enum WriterInner<T> {
+    Heap(Buf<T>),
+    #[cfg(unix)]
+    File {
+        file: Arc<File>,
+        off: u64,
+        aligned: usize,
+        written_end: usize,
+    },
+}
+
+impl<T: Copy> FileBufWriter<T> {
+    pub fn new(len: usize) -> FileBufWriter<T> {
+        let size = size_of::<T>();
+        if len == 0 || size == 0 {
+            return FileBufWriter {
+                len,
+                inner: WriterInner::Heap(Buf::with_capacity(len)),
+            };
+        }
+        #[cfg(unix)]
+        {
+            let bytes = len.checked_mul(size).expect("capacity overflow");
+            if !needs_drop::<T>()
+                && place_in_file(bytes)
+                && let Some((file, off, aligned)) = file_reserve(bytes)
+            {
+                return FileBufWriter {
+                    len,
+                    inner: WriterInner::File {
+                        file,
+                        off,
+                        aligned,
+                        written_end: 0,
+                    },
+                };
+            }
+            let b = on_heap(|| Buf::with_capacity(len));
+            FileBufWriter {
+                len,
+                inner: WriterInner::Heap(b),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = len.checked_mul(size).expect("capacity overflow");
+            FileBufWriter {
+                len,
+                inner: WriterInner::Heap(Buf::with_capacity(len)),
+            }
+        }
+    }
+
+    pub fn is_file(&self) -> bool {
+        !matches!(self.inner, WriterInner::Heap(_))
+    }
+
+    /// Direct pointer for single-pass parallel scatter when the destination is
+    /// already on the heap.
+    pub fn as_heap_mut_ptr(&mut self) -> Option<*mut T> {
+        match &mut self.inner {
+            WriterInner::Heap(b) => Some(b.as_mut_ptr()),
+            #[cfg(unix)]
+            WriterInner::File { .. } => None,
+        }
+    }
+
+    /// Writes `src` starting at element `elem_offset`. Callers must cover
+    /// every element `0..len` before calling `finish()`.
+    pub fn write_at(&mut self, elem_offset: usize, src: &[T]) {
+        debug_assert!(elem_offset + src.len() <= self.len);
+        if src.is_empty() || size_of::<T>() == 0 {
+            return;
+        }
+        match &mut self.inner {
+            WriterInner::Heap(b) => {
+                // SAFETY: `elem_offset + src.len() <= self.len <= b.capacity()`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        b.as_mut_ptr().add(elem_offset),
+                        src.len(),
+                    );
+                }
+            }
+            #[cfg(unix)]
+            WriterInner::File {
+                file,
+                off,
+                aligned,
+                written_end,
+            } => {
+                let size = size_of::<T>();
+                let byte_off = elem_offset * size;
+                let byte_len = std::mem::size_of_val(src);
+                // SAFETY: `src` holds initialized `T`.
+                let res = unsafe {
+                    write_raw_at(
+                        file,
+                        *off + byte_off as u64,
+                        src.as_ptr() as *const u8,
+                        byte_len,
+                    )
+                };
+                if let Err(e) = res {
+                    let mut heap = on_heap(|| Buf::<T>::with_capacity(self.len));
+                    let prev_bytes = *written_end * size;
+                    if prev_bytes > 0 {
+                        // SAFETY: `heap` has capacity for `self.len` elements.
+                        let _ = unsafe {
+                            read_raw_at(file, *off, heap.as_mut_ptr() as *mut u8, prev_bytes)
+                        };
+                    }
+                    // SAFETY: `elem_offset + src.len() <= self.len`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            heap.as_mut_ptr().add(elem_offset),
+                            src.len(),
+                        );
+                    }
+                    file_abort_reserve(file, *off, *aligned, &e.to_string());
+                    self.inner = WriterInner::Heap(heap);
+                } else {
+                    *written_end = (*written_end).max(elem_offset + src.len());
+                }
+            }
+        }
+    }
+
+    /// Maps the completed range (if file-backed) and returns the finished `Buf<T>`.
+    ///
+    /// # Safety
+    /// Every element in `0..len` must have been initialized via `write_at` or
+    /// `as_heap_mut_ptr`.
+    pub unsafe fn finish(mut self) -> Buf<T> {
+        let len = self.len;
+        let inner = std::mem::replace(&mut self.inner, WriterInner::Heap(Buf::new()));
+        match inner {
+            WriterInner::Heap(mut b) => {
+                // SAFETY: caller guarantees `0..len` was initialized.
+                unsafe { b.set_len(len) };
+                b
+            }
+            #[cfg(unix)]
+            WriterInner::File {
+                file, off, aligned, ..
+            } => {
+                if let Some(p) = file_finish_map(&file, off, aligned) {
+                    Buf {
+                        ptr: p.cast(),
+                        len,
+                        cap: len,
+                        kind: Kind::File,
+                        _owns: PhantomData,
+                    }
+                } else {
+                    let err = map_error(aligned);
+                    let mut heap = on_heap(|| Buf::<T>::with_capacity(len));
+                    let total_bytes = len * size_of::<T>();
+                    if total_bytes > 0 {
+                        // SAFETY: `heap` has capacity `len`.
+                        let _ = unsafe {
+                            read_raw_at(&file, off, heap.as_mut_ptr() as *mut u8, total_bytes)
+                        };
+                    }
+                    file_abort_reserve(&file, off, aligned, &err);
+                    // SAFETY: caller guarantees `0..len` was initialized.
+                    unsafe { heap.set_len(len) };
+                    heap
+                }
+            }
+        }
+    }
+}
+
+impl<T> Drop for FileBufWriter<T> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let WriterInner::File {
+            file, off, aligned, ..
+        } = &self.inner
+        {
+            punch_hole(file, *off, *aligned);
+        }
     }
 }
 

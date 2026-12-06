@@ -1,5 +1,16 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.16](https://github.com/birkskyum/manby/compare/v0.2.15...v0.2.16) - 2026-12-06
+
+### Faster or smaller
+
+- Reduce peak RSS, disk writes, and major page faults on large tilesets ([#139](https://github.com/birkskyum/manby/pull/139))
+
+### Dependencies
+
+- Bump windows-sys from 0.61.2 to 0.101.0 ([#136](https://github.com/birkskyum/manby/pull/136))
+- Bump mlt-core from 0.23.0 to 0.25.0 ([#135](https://github.com/birkskyum/manby/pull/135))
+
 ## [0.2.15](https://github.com/birkskyum/manby/compare/v0.2.14...v0.2.15) - 2026-11-29
 
 ### Added

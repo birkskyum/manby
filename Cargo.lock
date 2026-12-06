@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "manby"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2620,7 +2620,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tippecanoe-rs"
-version = "2.82.6"
+version = "2.82.7"
 dependencies = [
  "flatbuffers",
  "flate2",

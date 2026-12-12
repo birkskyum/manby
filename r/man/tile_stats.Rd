@@ -26,7 +26,9 @@ how many features of each layer the tiles at each zoom hold, which shows
 where dropping and coalescing took effect.
 }
 \examples{
-\dontrun{
-tile_stats("roads.pmtiles", layers = TRUE)
-}
+places <- system.file("extdata", "places.geojson", package = "manby")
+out <- tempfile(fileext = ".pmtiles")
+tile(places, out, maximum_zoom = 2)
+tile_stats(out, layers = TRUE)$layers
+unlink(out)
 }

@@ -20,11 +20,13 @@
 #'   TileJSON address of each tileset by name, `stop()`, which ends it, and
 #'   `alive()`, whether it serves.
 #' @examples
-#' \dontrun{
-#' server <- serve("roads.pmtiles")
-#' server$tilejson[["roads"]]
+#' places <- system.file("extdata", "places.geojson", package = "manby")
+#' out <- tempfile(fileext = ".pmtiles")
+#' tile(places, out, maximum_zoom = 2)
+#' server <- serve(out, port = 0, open = FALSE)
+#' server$tilejson
 #' server$stop()
-#' }
+#' unlink(out)
 #' @export
 serve <- function(tilesets, port = 8080, host = "127.0.0.1", open = interactive()) {
   if (in_webr()) {
@@ -66,7 +68,7 @@ manby_server <- function(lines, alive, stop) {
 serve_built_in <- function(args) {
   made <- builtin_serve(args[-1])
   if (made[[1]] != 0) {
-    stop(manby_error(made[[1]], args))
+    stop(manby_error(made[[1]], args, made[[2]]))
   }
   handle <- made[[3]]
   running <- TRUE
@@ -110,10 +112,9 @@ serve_program <- function(args, n) {
 
 #' @export
 print.manby_server <- function(x, ...) {
-  cat(
-    "manby serve", if (x$alive()) "at" else "stopped, was at", x$url, "\n",
-    paste0("  ", names(x$tilejson), ": ", x$tilejson, "\n"),
-    sep = ""
+  message(
+    "manby serve ", if (x$alive()) "at " else "stopped, was at ", x$url,
+    paste0("\n  ", names(x$tilejson), ": ", x$tilejson, collapse = "")
   )
   invisible(x)
 }

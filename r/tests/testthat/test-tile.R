@@ -154,7 +154,8 @@ test_that("an error from manby is a manby_error", {
 })
 
 test_that("an error shows no URL's query", {
-  e <- manby_error(1, c("-o", "x.pmtiles", "https://h/a.parquet?X-Amz-Signature=SECRET"))
+  url <- "https://h/a.parquet?X-Amz-Signature=SECRET"
+  e <- manby_error(1, c("-o", "x.pmtiles", url), paste("Could not read", url))
   expect_match(e$message, "https://h/a.parquet?<redacted>", fixed = TRUE)
   expect_no_match(e$message, "SECRET", fixed = TRUE)
 })
@@ -194,10 +195,27 @@ test_that("serve and the program are not in webR", {
   expect_error(manby_binary(), "does not run in webR")
 })
 
-test_that("manby runs", {
-  # built in, manby writes to the console itself
-  skip_if(built_in, "manby's messages don't go through R where it is built in")
-  expect_match(paste(capture.output(manby("--version"), type = "message"), collapse = ""), "^manby ")
+test_that("command reports can be handled or silenced in R", {
+  expect_message(manby("--version"), "^manby ")
+  expect_silent(suppressMessages(manby("--version")))
+  expect_silent(suppressMessages(manby("--help")))
+})
+
+test_that("server addresses are accessible without printing", {
+  server <- manby_server(c("http://localhost/", "places: http://localhost/places.json"),
+                         function() TRUE, function() NULL)
+  expect_identical(server$tilejson[["places"]], "http://localhost/places.json")
+  expect_message(print(server), "manby serve at http://localhost/")
+  expect_silent(suppressMessages(print(server)))
+})
+
+test_that("tile is quiet by default and returns the path invisibly", {
+  places <- system.file("extdata", "places.geojson", package = "manby", mustWork = TRUE)
+  out <- file.path(dir, "quiet.pmtiles")
+  expect_silent(result <- withVisible(tile(places, out, maximum_zoom = 2)))
+  expect_false(result$visible)
+  expect_identical(result$value, out)
+  expect_gt(sum(tile_stats(out)$zooms$tiles), 0)
 })
 
 test_that("manby runs built in", {

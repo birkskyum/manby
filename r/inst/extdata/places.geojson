@@ -1,0 +1,8 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {"type":"Feature","properties":{"name":"Copenhagen"},"geometry":{"type":"Point","coordinates":[12.57,55.68]}},
+    {"type":"Feature","properties":{"name":"Lisbon"},"geometry":{"type":"Point","coordinates":[-9.14,38.72]}},
+    {"type":"Feature","properties":{"name":"Zurich"},"geometry":{"type":"Point","coordinates":[8.54,47.38]}}
+  ]
+}

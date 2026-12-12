@@ -30,7 +30,8 @@ version, checks it against the release's checksums, and keeps it in the
 package's cache, \code{\link[tools:userdir]{tools::R_user_dir()}}. manby runs on macOS, Linux and Windows.
 }
 \examples{
-\dontrun{
-manby_binary()
+# Check a configured executable without downloading one.
+if (nzchar(getOption("manby.binary", Sys.getenv("MANBY_BINARY")))) {
+  manby_binary()
 }
 }

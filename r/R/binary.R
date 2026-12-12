@@ -14,8 +14,9 @@
 #' @param force Download it again, even if it is in the cache.
 #' @return The path of the program.
 #' @examples
-#' \dontrun{
-#' manby_binary()
+#' # Check a configured executable without downloading one.
+#' if (nzchar(getOption("manby.binary", Sys.getenv("MANBY_BINARY")))) {
+#'   manby_binary()
 #' }
 #' @export
 manby_binary <- function() {

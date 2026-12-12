@@ -16,9 +16,13 @@ zoom, as for tippecanoe.
 }
 \description{
 Runs manby with arguments as on the command line, such as \verb{manby join}.
+Use \code{"-q"} to suppress progress when building tiles. Use
+\code{\link[=suppressMessages]{suppressMessages()}} to silence R messages such as the version report.
 }
 \examples{
-\dontrun{
-manby("join", "-o", "map.pmtiles", "roads.pmtiles", "places.pmtiles")
-}
+places <- system.file("extdata", "places.geojson", package = "manby")
+out <- tempfile(fileext = ".pmtiles")
+manby("-q", "-z2", "-o", out, places)
+tile_stats(out)$zooms
+unlink(out)
 }

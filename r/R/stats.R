@@ -13,9 +13,11 @@
 #'   `largest`, the largest tiles; and with `layers`, `layers`, the tiles and
 #'   features of each layer at each zoom.
 #' @examples
-#' \dontrun{
-#' tile_stats("roads.pmtiles", layers = TRUE)
-#' }
+#' places <- system.file("extdata", "places.geojson", package = "manby")
+#' out <- tempfile(fileext = ".pmtiles")
+#' tile(places, out, maximum_zoom = 2)
+#' tile_stats(out, layers = TRUE)$layers
+#' unlink(out)
 #' @export
 tile_stats <- function(tileset, layers = FALSE, largest = 10) {
   args <- c(
@@ -23,16 +25,19 @@ tile_stats <- function(tileset, layers = FALSE, largest = 10) {
     if (isTRUE(layers)) "--layers", path.expand(tileset)
   )
   if (built_in()) {
-    # manby's messages go to the console there
     made <- builtin_stats(args[-1])
-    done <- list(status = made[[1]], stdout = made[[2]], stderr = character())
+    if (made[[1]] != 0) {
+      stop(manby_error(made[[1]], args, made[[2]]))
+    }
+    text <- made[[2]]
   } else {
     done <- processx::run(manby_binary(), args, error_on_status = FALSE)
+    if (done$status != 0) {
+      stop(manby_error(done$status, args, done$stderr))
+    }
+    text <- done$stdout
   }
-  if (done$status != 0) {
-    stop(manby_error(done$status, args, done$stderr))
-  }
-  r <- jsonlite::fromJSON(done$stdout, simplifyVector = FALSE)
+  r <- jsonlite::fromJSON(text, simplifyVector = FALSE)
   rows <- function(items, fields) {
     as.data.frame(
       stats::setNames(lapply(fields, function(f) vapply(items, function(i) as.numeric(i[[f]]), 0)), fields)

@@ -31,21 +31,37 @@ unsafe fn args(argc: c_int, argv: *const *const c_char) -> Vec<String> {
         .collect()
 }
 
-/// Runs manby's command line and gives its exit status.
+/// Runs manby's command line and returns help and version text to R.
 ///
 /// # Safety
 ///
-/// `argv` has `argc` NUL-terminated strings.
+/// `argv` has `argc` NUL-terminated strings, and `out` can be written.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn manby_r_run(argc: c_int, argv: *const *const c_char) -> c_int {
+pub unsafe extern "C" fn manby_r_run(
+    argc: c_int,
+    argv: *const *const c_char,
+    out: *mut *mut c_char,
+) -> c_int {
     // SAFETY: as the caller promises.
     let argv = unsafe { args(argc, argv) };
-    guarded(|| manby::command::run(&argv))
+    guarded(|| {
+        // The parser returns these reports as diagnostics with status zero.
+        // Let R signal a message before the CLI can print it to stderr.
+        if argv.len() == 2
+            && matches!(argv[1].as_str(), "--version" | "-v" | "--help" | "-H")
+            && let Err(e) = manby::options::parse_args(&argv)
+        {
+            // SAFETY: the caller gives somewhere to write.
+            unsafe { *out = into_c(e.message) };
+            return e.exit_code;
+        }
+        manby::command::run(&argv)
+    })
 }
 
 /// Makes `manby stats`'s reports from its arguments, the first being the
 /// program's name, into `*out`, to be freed with `manby_r_free`. Gives the
-/// exit status, after printing any error.
+/// exit status and returns any error in `*out`.
 ///
 /// # Safety
 ///
@@ -67,9 +83,8 @@ pub unsafe extern "C" fn manby_r_stats(
                 0
             }
             Err(e) => {
-                if !e.message.is_empty() {
-                    eprintln!("{}", e.message);
-                }
+                // SAFETY: the caller gives somewhere to write.
+                unsafe { *out.0 = into_c(e.message) };
                 e.exit_code
             }
         }
@@ -87,7 +102,7 @@ fn into_c(text: String) -> *mut c_char {
 /// name, on threads of its own. Writes the map's address and each tileset's
 /// TileJSON address, a line each, into `*out`, to be freed with
 /// `manby_r_free`, and the server into `*server`, to be stopped with
-/// `manby_r_serve_stop`. Gives the exit status, after printing any error.
+/// `manby_r_serve_stop`. Gives the exit status and returns any error in `*out`.
 ///
 /// # Safety
 ///
@@ -119,9 +134,8 @@ pub unsafe extern "C" fn manby_r_serve(
                 0
             }
             Err(e) => {
-                if !e.message.is_empty() {
-                    eprintln!("{}", e.message);
-                }
+                // SAFETY: the caller gives somewhere to write.
+                unsafe { *out.0 = into_c(e.message) };
                 e.exit_code
             }
         }
@@ -142,11 +156,11 @@ pub unsafe extern "C" fn manby_r_serve_stop(server: *mut c_void) {
     }
 }
 
-/// Frees a string from `manby_r_stats`.
+/// Frees text returned to R.
 ///
 /// # Safety
 ///
-/// `s` came from `manby_r_stats` and is freed once.
+/// `s` is null or came from `into_c` and is freed once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn manby_r_free(s: *mut c_char) {
     if !s.is_null() {

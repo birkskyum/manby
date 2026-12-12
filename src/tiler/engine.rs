@@ -29,6 +29,7 @@ use rayon::prelude::*;
 /// What every tile of a run shares.
 pub struct Ctx<'a> {
     pub(crate) cache: Option<&'a crate::update::Build>,
+    pub(super) branches: Option<super::branches::Branches>,
     pub store: &'a FeatureStore,
     pub o: &'a TileOptions,
     /// The position of each layer when the layers are sorted by name.
@@ -92,6 +93,7 @@ impl<'a> Ctx<'a> {
 
         Ctx {
             cache: None,
+            branches: None,
             codes,
             key_slots,
             key_accum,
@@ -1107,6 +1109,11 @@ pub fn drive<'s>(
     }
 
     let mut stats = d.stats;
+    if let (Some(branches), Some(build)) = (&ctx.branches, ctx.cache)
+        && !stats.incomplete
+    {
+        branches.finish(build, sink, &mut stats, &mut d.largest_written, d.most)?;
+    }
     if !stats.incomplete && stats.strategies.len() < (d.maxzoom + 1) as usize {
         stats
             .strategies
@@ -2027,6 +2034,17 @@ fn run_task(ctx: &Ctx<'_>, t: Task, tx: &Sender<Done>) -> crate::Result<Done> {
     if t.rp.children {
         let mut children = std::mem::take(&mut rt.children);
         store_inputs(&mut children, &t.child_spool)?;
+        if let (Some(branches), Some(build)) = (&ctx.branches, ctx.cache)
+            && children.first().is_some_and(|c| c.z == branches.zoom)
+        {
+            let mut keep = Vec::with_capacity(children.len());
+            for child in children {
+                if !branches.reuse(build, ctx, &child)? {
+                    keep.push(child);
+                }
+            }
+            children = keep;
+        }
         let _ = tx.send(Done::Read {
             level: t.level,
             idx: t.idx,
@@ -2049,9 +2067,14 @@ fn run_task(ctx: &Ctx<'_>, t: Task, tx: &Sender<Done>) -> crate::Result<Done> {
     if t.pass > 0 {
         crate::profile::tile_retry();
     }
-    let mut result = match ctx.cache {
-        Some(db) => super::cache::make(db, ctx, &rt, &t.mp, t.pass)?,
-        None => make_tile(ctx, &rt, &t.mp),
+    let mut result = match (ctx.cache, &ctx.branches) {
+        (Some(b), Some(branches)) if rt.z >= branches.zoom => {
+            let result = make_tile(ctx, &rt, &t.mp);
+            branches.save(b, &rt, &result)?;
+            result
+        }
+        (Some(db), _) => super::cache::make(db, ctx, &rt, &t.mp, t.pass)?,
+        _ => make_tile(ctx, &rt, &t.mp),
     };
     drop(rt);
     let tile = result.tile.take();

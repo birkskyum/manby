@@ -298,6 +298,65 @@ fn recovers_only_the_recorded_previous_archive() {
 }
 
 #[test]
+fn reused_branches_match_fresh_tiles_and_zoom_metadata() {
+    let w = Work::new();
+    let mut rows: Vec<_> = (0..160u32)
+        .map(|i| point(i, (i * 37 % 356) as i32 - 178, (i * 43 % 148) as i32 - 74))
+        .collect();
+    let flags = "-q -l places -z7 -r1 --memory-budget=64M";
+    w.run(
+        &format!("--updatable {flags} -o data.mbtiles -"),
+        rows.concat().as_bytes(),
+        true,
+    );
+    let metadata = |name: &str| {
+        let db = rusqlite::Connection::open(w.0.join(name)).unwrap();
+        db.prepare(
+            "SELECT name,value FROM metadata WHERE name IN
+            ('strategies','center','maxzoom','minzoom','bounds','json')",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<BTreeMap<_, _>, _>>()
+        .unwrap()
+    };
+    for edit in ["", "move", "delete", ""] {
+        let change = match edit {
+            "move" => {
+                rows[0] = point(0, 179, 30);
+                rows[0].clone()
+            }
+            "delete" => {
+                rows.remove(0);
+                "{\"type\":\"Feature\",\"id\":0,\"geometry\":null}\n".to_owned()
+            }
+            _ => String::new(),
+        };
+        let out = w.run(
+            "update data.mbtiles -q --profile --threads=2 -",
+            change.as_bytes(),
+            true,
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        let p = &report["profile"];
+        assert!(p["branches_reused"].as_u64().unwrap() > 0, "{p}");
+        if edit.is_empty() {
+            assert_eq!(p["tile_passes_rebuilt"], 0);
+        }
+        w.run(
+            &format!("{flags} -f -o full.mbtiles"),
+            rows.concat().as_bytes(),
+            true,
+        );
+        let expected = w.tiles("full.mbtiles");
+        assert_eq!(p["tiles"], expected.len());
+        assert_eq!(w.tiles("data.mbtiles"), expected);
+        assert_eq!(metadata("data.mbtiles"), metadata("full.mbtiles"));
+    }
+}
+
+#[test]
 fn updated_zoom_thresholds_match_a_full_build() {
     let w = Work::new();
     let mut base = String::new();
@@ -318,6 +377,7 @@ fn updated_zoom_thresholds_match_a_full_build() {
     let repeat = w.run("update world.pmtiles -q --profile -", b"", true);
     let report: serde_json::Value = serde_json::from_slice(&repeat.stderr).unwrap();
     let profile = &report["profile"];
+    assert_eq!(profile["branches_reused"], 0);
     assert!(profile["tile_passes_reused"].as_u64().unwrap() > 0);
     assert_eq!(profile["tile_passes_rebuilt"], 0);
     w.run(

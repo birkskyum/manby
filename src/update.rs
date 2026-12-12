@@ -35,6 +35,7 @@ pub(crate) struct Build {
     pub recipe_hash: u128,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
+    pub branches_reused: AtomicU64,
 }
 
 pub(crate) fn invalid(e: impl std::fmt::Display) -> Error {
@@ -473,6 +474,7 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
         ),
         hits: AtomicU64::new(0),
         misses: AtomicU64::new(0),
+        branches_reused: AtomicU64::new(0),
     };
     let mut published = None;
     let (features, tiles) = if prepare {
@@ -525,7 +527,13 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
         eprintln!("Tile passes reused {}, rebuilt {}", counts.0, counts.1);
     }
     if let Some(p) = profile {
-        p.finish(features, tiles, b.staged.is_some().then_some(counts));
+        p.finish(
+            features,
+            tiles,
+            b.staged
+                .is_some()
+                .then_some((counts.0, counts.1, b.branches_reused.load(Relaxed))),
+        );
     }
     Ok(false)
 }

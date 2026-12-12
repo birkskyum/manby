@@ -239,6 +239,51 @@ impl Parked {
 }
 
 impl TileInput {
+    /// Hash the actual clipped inputs to a branch, including buffer copies,
+    /// gaps, and the features in the order the children will see them.
+    pub(super) fn branch_key(&self, ctx: &Ctx<'_>, recipe: u128) -> crate::Result<[u8; 16]> {
+        use std::hash::Hash;
+        let o = ctx.o;
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        (
+            recipe,
+            o.minzoom,
+            o.maxzoom,
+            o.basezoom,
+            o.droprate.to_bits(),
+            o.geometry_scale,
+            o.cluster_maxzoom,
+            self.z,
+            self.x,
+            self.y,
+            self.count,
+        )
+            .hash(&mut h);
+        let loaded = match &self.data {
+            InputData::Single(stored) => Some(stored.load_sequential()?),
+            InputData::Chunks { .. } => None,
+        };
+        let layout = self.layout(loaded.as_deref());
+        let mut cursor = layout.cursor(0..layout.runs.len());
+        let mut geom = DrawVec::new();
+        let mut bbox = [0i64; 4];
+        while let Some((fi, gap)) = cursor.next(&mut geom, &mut bbox)? {
+            let f = &ctx.store.features[fi as usize];
+            // Absolute row numbers shift after a deletion. The ordered stream
+            // already captures tie breaks. Only input-order modes use seq later.
+            (gap, f.layer, geom.len()).hash(&mut h);
+            if o.p(P_INPUT_ORDER) || o.retain_points_multiplier > 1 {
+                f.seq.hash(&mut h);
+            }
+            super::cache::hash_feature(&mut h, ctx.store, fi as usize);
+            for d in &geom {
+                (d.op, d.x, d.y).hash(&mut h);
+            }
+            geom.clear();
+        }
+        Ok(h.digest128().to_le_bytes())
+    }
+
     /// The input as a `Parked`, if its bytes are in `spool` with its runs
     /// and so all that is left of it is where they are.
     pub fn park(&self, spool: &Arc<Spool>) -> Option<Parked> {

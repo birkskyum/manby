@@ -8,7 +8,7 @@ description: Update a PMTiles or MBTiles archive by feature ID, or share project
 Use one GeoJSON Feature per line. Each feature needs a unique unsigned integer `id` at the top level. Use the same ID for that feature in every update.
 
 ```sh
-manby --updatable -l places -z12 --drop-densest-as-needed -o world.pmtiles places.geojsonl
+manby --updatable -l places -z12 -o world.pmtiles places.geojsonl
 manby update world.pmtiles changes.geojsonl
 ```
 
@@ -25,11 +25,11 @@ Changes apply in input order. Replacements retain their original position. A mis
 
 ## What gets reused
 
-The store holds projected geometries and typed properties, including features hidden at every zoom. An update recomputes the global ordering and zoom plan, traverses the tiles, and compares each tile's clipped candidates, properties and dropping thresholds to the previous build. A matching pass reuses the encoded tile and its statistics. A feature move can change both its former and new tiles. A stricter threshold can also change distant tiles at that zoom.
+The store holds projected geometries and typed properties, including features hidden at every zoom. An update recomputes the global ordering and zoom plan. When tiles can be made independently, Manby compares the clipped input to each branch of the tile pyramid at an intermediate zoom. If the input, feature order, properties and zoom plan match, it copies the branch's tiles and restores its statistics without visiting its descendants. A move can affect both the old and new branches, including neighboring tiles within the buffer.
 
-For a small cache, Manby reads previous passes in one batch so workers can look them up in memory. It budgets at most one eighth of `--memory-budget`, capped at 512 MiB, for this step. Larger caches use indexed SQLite lookups.
+With zoom-wide dropping such as `--drop-densest-as-needed`, a change can affect distant tiles at the same zoom. Manby then checks each tile pass against its previous inputs and thresholds. It also uses this method when zooms may be extended or there is no suitable intermediate zoom up to zoom 7. For this cache, Manby reads previous passes in one batch if they fit in one eighth of `--memory-budget`, capped at 512 MiB. Larger caches use indexed SQLite lookups.
 
-The writer assembles a new archive, so the work still includes reading the store, traversing the pyramid and writing the output. When the tiles are inexpensive to encode, a full build can be faster. Allow space for the store, cached tile passes, SQLite journal and a second archive. Use `-q --profile` to see `tile_passes_reused` and `tile_passes_rebuilt` in the JSON report.
+The writer assembles a new archive, so the work still includes reading the store and writing the output. When the tiles are inexpensive to encode, a full build can be faster. Allow space for the store, cached tiles, SQLite journal and a second archive. Use `-q --profile` to see `branches_reused`, `tile_passes_reused` and `tile_passes_rebuilt`. Reused passes include the passes in skipped branches.
 
 ## Reuse input across machines
 
@@ -47,7 +47,8 @@ Each shard reads the projected features and does its own ordering and zoom plann
 ## Scope and recovery
 
 - When the first argument is `prepare`, `build` or `update` and a file with that name exists in the working directory, Manby treats it as an input file. This keeps existing Tippecanoe commands working. Run the corresponding store command from a directory without that file.
-- This experimental format accepts one GeoJSONL input in longitude and latitude. The store uses the Manby version that created it. Keep your original input and change history for upgrades.
+- This experimental format accepts one GeoJSONL input in longitude and latitude. Store compatibility depends on the record format. Manby reads stores created by 0.2.18 and upgrades them on the first successful update. Back up both files first. Older releases cannot read the upgraded store. A new encoder version rebuilds cached tiles from the projected features.
 - Set tiling options at creation. Supported options include `-l`, `-n`, `-z` (including `-zg`), `-Z`, `-r`, `-B`, `-b`, `-d`, `-D`, `-m`, `-M`, `-O`, `--drop-densest-as-needed`, `--drop-smallest-as-needed`, `--drop-fraction-as-needed`, `--coalesce-densest-as-needed`, `--as-needed-per-tile`, `--extend-zooms-if-still-dropping`, `--tile-format`, `--mlt-profile` and `--compression`. Unsupported options fail before the build. Each invocation can set `--threads`, `--memory-budget`, `--profile` and `-q`.
 - Use a new store path when starting over. Manby refuses to overwrite a store, even with `-f`. A regular archive lacks the original features needed for updates.
-- Keep one writer per archive. Back up the pair together between updates. The SQLite commit and archive rename are separate operations. An interruption between them or a manual replacement leaves a mismatched pair. Manby verifies the archive checksum before applying changes and refuses mismatches. Restore a matching backup or start a new updatable build from your sources. You can also recover the last committed features as a standalone archive with `manby build world.pmtiles.manby -o recovered.pmtiles`.
+- Keep one writer per archive. Back up the pair together between updates. If the process stops after committing changes to SQLite but before replacing the archive, the next update includes those committed changes. To recover without adding changes, run `manby update --recover world.pmtiles`. A matching archive is left alone. A deletion that already committed does not need to be sent again.
+- Recovery checks the previous archive's checksum recorded during publication. If another program replaced the archive or the store came from a different build, Manby refuses to overwrite it. Restore a matching backup, or export the last committed features as a standalone archive with `manby build world.pmtiles.manby -o recovered.pmtiles`.

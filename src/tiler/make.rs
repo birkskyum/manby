@@ -2927,7 +2927,7 @@ struct Retry<'r> {
     kept_attribute_values: &'r mut Vec<f64>,
 }
 
-fn can_drop_as_needed(o: &super::TileOptions, z: i32, cluster_maxzoom: i32) -> bool {
+pub(super) fn can_drop_as_needed(o: &super::TileOptions, z: i32, cluster_maxzoom: i32) -> bool {
     o.a(A_INCREASE_GAMMA_AS_NEEDED)
         || o.a(A_DROP_DENSEST_AS_NEEDED)
         || o.a(A_COALESCE_DENSEST_AS_NEEDED)

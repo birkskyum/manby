@@ -247,6 +247,135 @@ fn update_moves_deletes_and_rolls_back() {
 }
 
 #[test]
+fn recovers_only_the_recorded_previous_archive() {
+    let w = Work::new();
+    for ext in ["pmtiles", "mbtiles"] {
+        let name = format!("recover.{ext}");
+        let store = w.0.join(format!("{name}.manby"));
+        w.ok(&format!("-q --updatable -l in -z4 -o {name} in.geojsonl"));
+        let old = w.read(&name);
+        // Simulate a 0.2.18 store, before the pending table existed.
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch("DROP TABLE pending; UPDATE meta SET version='manby-store-1/0.2.18'")
+            .unwrap();
+        let prior: Vec<u8> = db
+            .query_row("SELECT digest FROM meta", [], |row| row.get(0))
+            .unwrap();
+        drop(db);
+        w.run(
+            &format!("update {name} -"),
+            point(2, 4, 32).as_bytes(),
+            true,
+        );
+        let expected = w.tiles(&name);
+        let mark_pending = || {
+            let db = rusqlite::Connection::open(&store).unwrap();
+            db.execute("INSERT INTO pending VALUES (?)", [&prior])
+                .unwrap();
+        };
+        // Crash after rename but before clearing the old checksum. Confirming
+        // the current archive must retire the old checksum permanently.
+        mark_pending();
+        let current = w.read(&name);
+        w.ok(&format!("update --recover {name}"));
+        assert_eq!(w.read(&name), current);
+        w.write(&name, &old);
+        w.run(&format!("update --recover {name}"), &[], false);
+
+        // Crash after SQLite committed, before the new archive was renamed.
+        mark_pending();
+        w.write(&name, b"unrelated archive");
+        w.run(&format!("update --recover {name}"), &[], false);
+        assert_eq!(w.read(&name), b"unrelated archive");
+        w.write(&name, &old);
+        w.ok(&format!("update --recover {name}"));
+        assert_eq!(w.tiles(&name), expected);
+        w.write(&name, &old);
+        w.run(&format!("update --recover {name}"), &[], false);
+        mark_pending();
+        w.run(
+            &format!("update {name} -"),
+            point(3, 80, 45).as_bytes(),
+            true,
+        );
+        let fresh = format!("full.{ext}");
+        let all = point(1, 30, 30) + &point(2, 4, 32) + &point(3, 80, 45);
+        w.run(&format!("-q -z4 -l in -o {fresh}"), all.as_bytes(), true);
+        assert_eq!(w.tiles(&name), w.tiles(&fresh));
+
+        // A missing archive is recoverable only when the first publication
+        // was interrupted, recorded as a pending row with a NULL checksum.
+        std::fs::remove_file(w.0.join(&name)).unwrap();
+        w.run(&format!("update --recover {name}"), &[], false);
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .execute("INSERT INTO pending VALUES (NULL)", [])
+            .unwrap();
+        w.ok(&format!("update --recover {name}"));
+        assert_eq!(w.tiles(&name), w.tiles(&fresh));
+    }
+}
+
+#[test]
+fn reused_branches_match_fresh_tiles_and_zoom_metadata() {
+    let w = Work::new();
+    let mut rows: Vec<_> = (0..160u32)
+        .map(|i| point(i, (i * 37 % 356) as i32 - 178, (i * 43 % 148) as i32 - 74))
+        .collect();
+    let flags = "-q -l places -z7 -r1 --memory-budget=64M";
+    w.run(
+        &format!("--updatable {flags} -o data.mbtiles -"),
+        rows.concat().as_bytes(),
+        true,
+    );
+    let metadata = |name: &str| {
+        let db = rusqlite::Connection::open(w.0.join(name)).unwrap();
+        db.prepare(
+            "SELECT name,value FROM metadata WHERE name IN
+            ('strategies','center','maxzoom','minzoom','bounds','json')",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<BTreeMap<_, _>, _>>()
+        .unwrap()
+    };
+    for edit in ["", "move", "delete", ""] {
+        let change = match edit {
+            "move" => {
+                rows[0] = point(0, 179, 30);
+                rows[0].clone()
+            }
+            "delete" => {
+                rows.remove(0);
+                "{\"type\":\"Feature\",\"id\":0,\"geometry\":null}\n".to_owned()
+            }
+            _ => String::new(),
+        };
+        let out = w.run(
+            "update data.mbtiles -q --profile --threads=2 -",
+            change.as_bytes(),
+            true,
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        let p = &report["profile"];
+        assert!(p["branches_reused"].as_u64().unwrap() > 0, "{p}");
+        if edit.is_empty() {
+            assert_eq!(p["tile_passes_rebuilt"], 0);
+        }
+        w.run(
+            &format!("{flags} -f -o full.mbtiles"),
+            rows.concat().as_bytes(),
+            true,
+        );
+        let expected = w.tiles("full.mbtiles");
+        assert_eq!(p["tiles"], expected.len());
+        assert_eq!(w.tiles("data.mbtiles"), expected);
+        assert_eq!(metadata("data.mbtiles"), metadata("full.mbtiles"));
+    }
+}
+
+#[test]
 fn updated_zoom_thresholds_match_a_full_build() {
     let w = Work::new();
     let mut base = String::new();
@@ -267,6 +396,7 @@ fn updated_zoom_thresholds_match_a_full_build() {
     let repeat = w.run("update world.pmtiles -q --profile -", b"", true);
     let report: serde_json::Value = serde_json::from_slice(&repeat.stderr).unwrap();
     let profile = &report["profile"];
+    assert_eq!(profile["branches_reused"], 0);
     assert!(profile["tile_passes_reused"].as_u64().unwrap() > 0);
     assert_eq!(profile["tile_passes_rebuilt"], 0);
     w.run(

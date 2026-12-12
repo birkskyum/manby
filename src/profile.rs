@@ -67,7 +67,7 @@ impl Profile {
         self.writes = writes;
         self.faults = current;
     }
-    pub fn finish(mut self, features: u64, tiles: u64, cache: Option<(u64, u64)>) {
+    pub fn finish(mut self, features: u64, tiles: u64, cache: Option<(u64, u64, u64)>) {
         self.mark("publish");
         let writes: u64 = self
             .phases
@@ -86,7 +86,8 @@ impl Profile {
             "tile_retries": RETRIES.load(Relaxed)-self.retries,
             "phases": self.phases,
         });
-        if let Some((hits, misses)) = cache {
+        if let Some((hits, misses, branches)) = cache {
+            data["branches_reused"] = branches.into();
             data["tile_passes_reused"] = hits.into();
             data["tile_passes_rebuilt"] = misses.into();
         }

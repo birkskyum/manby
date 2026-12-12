@@ -225,30 +225,33 @@ fn fingerprint(recipe: u128, ctx: &Ctx<'_>, rt: &ReadTile, mp: &MakeParams) -> [
         for d in rt.cand_geom(c, &mut scratch) {
             (d.op, d.x, d.y).hash(&mut h);
         }
-        let idx = c.fi as usize;
-        let f = &store.features[idx];
-        (
-            f.ix,
-            f.feature_minzoom,
-            f.tippecanoe_minzoom,
-            f.tippecanoe_maxzoom,
-            f.t,
-            f.keep_index,
-            f.has_id,
-            store.id(idx),
-            store.extent(idx),
-            store.label_point(idx),
-            f.attr_len,
-        )
-            .hash(&mut h);
-        store.layers[f.layer as usize].name.hash(&mut h);
-        for a in store.feature_attrs(f) {
-            store.keys[a.key as usize].hash(&mut h);
-            let v = store.values.get(a.value);
-            (v.type_, v.s).hash(&mut h);
-        }
+        hash_feature(&mut h, store, c.fi as usize);
     }
     h.digest128().to_le_bytes()
+}
+
+pub(super) fn hash_feature(h: &mut Xxh3, store: &crate::store::FeatureStore, idx: usize) {
+    let f = &store.features[idx];
+    (
+        f.ix,
+        f.feature_minzoom,
+        f.tippecanoe_minzoom,
+        f.tippecanoe_maxzoom,
+        f.t,
+        f.keep_index,
+        f.has_id,
+        store.id(idx),
+        store.extent(idx),
+        store.label_point(idx),
+        f.attr_len,
+    )
+        .hash(h);
+    store.layers[f.layer as usize].name.hash(h);
+    for a in store.feature_attrs(f) {
+        store.keys[a.key as usize].hash(h);
+        let v = store.values.get(a.value);
+        (v.type_, v.s).hash(h);
+    }
 }
 
 pub(crate) fn make(

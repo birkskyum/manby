@@ -1,5 +1,13 @@
 # Benchmarks
 
+## Incremental builds
+
+After `cargo build --release` and `bench/fetch-data.sh`, run `python3 bench/updates.py` from the repository root. The benchmark assigns stable IDs to the primary roads, alternates one property edit and its reversal, and compares the PMTiles directories and tile bytes with a fresh build each time. It reports the median after a warm-up. Pass `--baseline /path/to/older/manby` to time a second binary on a separate store.
+
+For other workloads use `python3 bench/updates.py bench/data/cb_2023_us_tract_500k.geojsonl --zoom 10` or `python3 bench/updates.py bench/data/points4m.geojsonl --zoom 12`. Allow temporary space for two copies of the input, archives and stores.
+
+## Full builds
+
 `fetch-data.sh` downloads the data into `data/` and converts it to newline-delimited GeoJSON:
 
 | File | What | Size |

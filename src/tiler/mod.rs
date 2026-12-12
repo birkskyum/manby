@@ -7,6 +7,7 @@
 //! then works on those candidates without reading them again.
 
 mod accum;
+mod branches;
 pub(crate) mod cache;
 mod encode;
 mod engine;
@@ -377,6 +378,9 @@ pub(crate) fn tile_with_cache(
     let helpers = std::sync::Arc::new(util::Helpers::new(threads.saturating_sub(1)));
     let mut ctx = pool.install(|| engine::Ctx::new(store, topts, helpers));
     ctx.cache = cache;
+    if let Some(b) = cache {
+        ctx.branches = branches::Branches::new(topts, b)?;
+    }
     let root = pool.install(|| engine::root_input(&ctx));
     if topts.timing {
         eprintln!("setup {:.3}s", started.elapsed().as_secs_f64());

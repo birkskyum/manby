@@ -1,0 +1,5 @@
+# libdeflate 1.27 requires C11. Its cc-rs build leaves MSVC in the default
+# C mode, which rejects <stdatomic.h>. Cover both Windows release targets.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
+CFLAGS_aarch64_pc_windows_msvc = "/std:c11"

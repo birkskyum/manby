@@ -1,5 +1,13 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.17](https://github.com/birkskyum/manby/compare/v0.2.16...v0.2.17) - 2026-12-12
+
+### Dependencies
+
+- Bump the cargo group with 3 updates ([#140](https://github.com/birkskyum/manby/pull/140))
+- Bump mlt-core from 0.25.0 to 0.26.0 ([#141](https://github.com/birkskyum/manby/pull/141))
+- Bump tikv-jemallocator from 0.7.0 to 0.8.0 ([#142](https://github.com/birkskyum/manby/pull/142))
+
 ## [0.2.16](https://github.com/birkskyum/manby/compare/v0.2.15...v0.2.16) - 2026-12-06
 
 ### Faster or smaller

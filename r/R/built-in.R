@@ -17,7 +17,7 @@ built_in <- function() {
   state$built_in
 }
 
-#' Runs manby's command line in R's process and gives its exit status.
+#' Runs manby's command line in R's process and gives its status and any report.
 #' @noRd
 builtin_run <- function(args) {
   .Call("manby_run_", c("manby", args), PACKAGE = "manby")

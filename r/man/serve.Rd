@@ -34,9 +34,11 @@ Each tileset's tiles and TileJSON can also go in a map of one's own, as
 can a PMTiles archive itself, at its file name after \verb{$url}.
 }
 \examples{
-\dontrun{
-server <- serve("roads.pmtiles")
-server$tilejson[["roads"]]
+places <- system.file("extdata", "places.geojson", package = "manby")
+out <- tempfile(fileext = ".pmtiles")
+tile(places, out, maximum_zoom = 2)
+server <- serve(out, port = 0, open = FALSE)
+server$tilejson
 server$stop()
-}
+unlink(out)
 }

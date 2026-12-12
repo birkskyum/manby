@@ -5,7 +5,7 @@
 #include <Rinternals.h>
 #include <R_ext/Rdynload.h>
 
-int manby_r_run(int argc, const char **argv);
+int manby_r_run(int argc, const char **argv, char **out);
 int manby_r_stats(int argc, const char **argv, char **out);
 int manby_r_serve(int argc, const char **argv, char **out, void **server);
 void manby_r_serve_stop(void *server);
@@ -21,23 +21,29 @@ static const char **arguments(SEXP args)
 	return argv;
 }
 
-/* manby's command line: the exit status */
-SEXP manby_run_(SEXP args)
+/* Return status and optional text together so R controls how it is shown. */
+static SEXP command_result(int status, char *out)
 {
-	return ScalarInteger(manby_r_run(LENGTH(args), arguments(args)));
-}
-
-/* manby stats: the exit status and the reports */
-SEXP manby_stats_(SEXP args)
-{
-	char *out = NULL;
-	int status = manby_r_stats(LENGTH(args), arguments(args), &out);
 	SEXP result = PROTECT(allocVector(VECSXP, 2));
 	SET_VECTOR_ELT(result, 0, ScalarInteger(status));
 	SET_VECTOR_ELT(result, 1, out ? mkString(out) : allocVector(STRSXP, 0));
 	manby_r_free(out);
 	UNPROTECT(1);
 	return result;
+}
+
+SEXP manby_run_(SEXP args)
+{
+	char *out = NULL;
+	int status = manby_r_run(LENGTH(args), arguments(args), &out);
+	return command_result(status, out);
+}
+
+SEXP manby_stats_(SEXP args)
+{
+	char *out = NULL;
+	int status = manby_r_stats(LENGTH(args), arguments(args), &out);
+	return command_result(status, out);
 }
 
 /* stops a server, once */

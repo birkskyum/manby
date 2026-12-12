@@ -38,28 +38,22 @@
 #'   computes each over the points of each H3 cell, with its spatial and H3
 #'   extensions, and the hexagons get them as attributes of those names. The
 #'   points of a Parquet file are taken to be in WGS 84.
+#' @param quiet Suppress progress and informational output. Set to
+#'   `FALSE` to show progress.
 #' @return `output`, invisibly.
 #' @examples
-#' \dontrun{
-#' nc <- sf::st_read(system.file("shape/nc.shp", package = "sf"))
-#' tile(nc, "nc.pmtiles", layer = "counties", maximum_zoom = "g")
+#' places <- system.file("extdata", "places.geojson", package = "manby")
+#' out <- tempfile(fileext = ".pmtiles")
+#' tile(places, out, layer = "cities", maximum_zoom = 2)
+#' tile_stats(out)$zooms
 #'
-#' con <- DBI::dbConnect(duckdb::duckdb())
-#' roads <- dplyr::tbl(con, dplyr::sql(
-#'   "SELECT name, class, geometry FROM 'roads.parquet' WHERE class = 'motorway'"
-#' ))
-#' tile(roads, "roads.pmtiles", maximum_zoom = 14, drop_densest_as_needed = TRUE)
-#'
-#' tile(list(roads = roads, places = "places.parquet"), "map.pmtiles", "-zg")
-#'
-#' tile(places, "places.pmtiles", maximum_zoom = 12, h3 = TRUE,
-#'   h3_sql = c(p90 = "quantile_cont(price, 0.9)", kinds = "count(DISTINCT kind)"))
-#'
-#' tile(list(points = "liechtenstein.osm.pbf", lines = "liechtenstein.osm.pbf"),
-#'   "liechtenstein.pmtiles", maximum_zoom = 14, drop_densest_as_needed = TRUE)
+#' if (requireNamespace("sf", quietly = TRUE)) {
+#'   cities <- sf::st_read(places, quiet = TRUE)
+#'   tile(list(cities = cities, capitals = cities[1:2, ]), out, maximum_zoom = 2)
 #' }
+#' unlink(out)
 #' @export
-tile <- function(data, output, ..., layer = NULL, force = TRUE, h3_sql = NULL) {
+tile <- function(data, output, ..., layer = NULL, force = TRUE, h3_sql = NULL, quiet = TRUE) {
   output <- path.expand(as.character(output))
   if (is_layers(data)) {
     if (is.null(names(data)) || !all(nzchar(names(data)))) {
@@ -75,6 +69,7 @@ tile <- function(data, output, ..., layer = NULL, force = TRUE, h3_sql = NULL) {
   argv <- c(
     "-o", output,
     if (isTRUE(force)) "--force",
+    if (isTRUE(quiet)) "--quiet",
     flags(dots[named]),
     as.character(unlist(dots[!named]))
   )
@@ -133,15 +128,19 @@ tile <- function(data, output, ..., layer = NULL, force = TRUE, h3_sql = NULL) {
 #' Runs manby
 #'
 #' Runs manby with arguments as on the command line, such as `manby join`.
+#' Use `"-q"` to suppress progress when building tiles. Use
+#' [suppressMessages()] to silence R messages such as the version report.
 #'
 #' @param ... The arguments.
 #' @return Nothing. If manby fails, an error of class `manby_error`, with its
 #'   exit status in `status`: 100 when the tileset is complete only to a lower
 #'   zoom, as for tippecanoe.
 #' @examples
-#' \dontrun{
-#' manby("join", "-o", "map.pmtiles", "roads.pmtiles", "places.pmtiles")
-#' }
+#' places <- system.file("extdata", "places.geojson", package = "manby")
+#' out <- tempfile(fileext = ".pmtiles")
+#' manby("-q", "-z2", "-o", out, places)
+#' tile_stats(out)$zooms
+#' unlink(out)
 #' @export
 manby <- function(...) {
   run(as.character(c(...)))
@@ -149,19 +148,21 @@ manby <- function(...) {
 
 run <- function(args) {
   if (built_in()) {
-    status <- builtin_run(args)
-    if (status != 0) {
-      stop(manby_error(status, args))
+    result <- builtin_run(args)
+    if (result[[1]] != 0) {
+      stop(manby_error(result[[1]], args, result[[2]]))
+    }
+    if (length(result[[2]])) {
+      message(result[[2]], appendLF = !endsWith(result[[2]], "\n"))
     }
     return(invisible())
   }
-  out <- function(x, proc) cat(x)
-  err <- function(x, proc) cat(x, file = stderr())
+  report <- function(x, proc) message(x, appendLF = FALSE)
   status <- processx::run(
     manby_binary(), args,
     error_on_status = FALSE,
-    stdout_callback = out,
-    stderr_callback = err
+    stdout_callback = report,
+    stderr_callback = report
   )$status
   if (status != 0) {
     stop(manby_error(status, args))
@@ -180,7 +181,7 @@ manby_error <- function(status, args, detail = character()) {
     class = c("manby_error", "error", "condition"),
     list(
       message = paste(
-        c(paste0("manby exited with status ", status, ": ", paste(shown(args), collapse = " ")), detail),
+        c(paste0("manby exited with status ", status, ": ", paste(shown(args), collapse = " ")), shown(detail)),
         collapse = "\n"
       ),
       call = NULL,

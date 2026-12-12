@@ -268,14 +268,22 @@ fn recovers_only_the_recorded_previous_archive() {
             true,
         );
         let expected = w.tiles(&name);
-        let interrupt = || {
-            // Crash after SQLite committed, before the new archive was renamed.
+        let mark_pending = || {
             let db = rusqlite::Connection::open(&store).unwrap();
             db.execute("INSERT INTO pending VALUES (?)", [&prior])
                 .unwrap();
-            w.write(&name, &old);
         };
-        interrupt();
+        // Crash after rename but before clearing the old checksum. Confirming
+        // the current archive must retire the old checksum permanently.
+        mark_pending();
+        let current = w.read(&name);
+        w.ok(&format!("update --recover {name}"));
+        assert_eq!(w.read(&name), current);
+        w.write(&name, &old);
+        w.run(&format!("update --recover {name}"), &[], false);
+
+        // Crash after SQLite committed, before the new archive was renamed.
+        mark_pending();
         w.write(&name, b"unrelated archive");
         w.run(&format!("update --recover {name}"), &[], false);
         assert_eq!(w.read(&name), b"unrelated archive");
@@ -284,7 +292,7 @@ fn recovers_only_the_recorded_previous_archive() {
         assert_eq!(w.tiles(&name), expected);
         w.write(&name, &old);
         w.run(&format!("update --recover {name}"), &[], false);
-        interrupt();
+        mark_pending();
         w.run(
             &format!("update {name} -"),
             point(3, 80, 45).as_bytes(),
@@ -293,6 +301,17 @@ fn recovers_only_the_recorded_previous_archive() {
         let fresh = format!("full.{ext}");
         let all = point(1, 30, 30) + &point(2, 4, 32) + &point(3, 80, 45);
         w.run(&format!("-q -z4 -l in -o {fresh}"), all.as_bytes(), true);
+        assert_eq!(w.tiles(&name), w.tiles(&fresh));
+
+        // A missing archive is recoverable only when the first publication
+        // was interrupted, recorded as a pending row with a NULL checksum.
+        std::fs::remove_file(w.0.join(&name)).unwrap();
+        w.run(&format!("update --recover {name}"), &[], false);
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .execute("INSERT INTO pending VALUES (NULL)", [])
+            .unwrap();
+        w.ok(&format!("update --recover {name}"));
         assert_eq!(w.tiles(&name), w.tiles(&fresh));
     }
 }

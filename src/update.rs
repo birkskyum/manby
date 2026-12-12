@@ -1,6 +1,6 @@
 //! Versioned, reusable projected inputs and the optional per-pass tile cache.
-//! Each mutation holds an IMMEDIATE transaction from validation to publication.
-//! Closing a connection on error rolls back the feature edits and cache writes.
+//! An IMMEDIATE transaction commits edits, cache writes and the pending
+//! archive replacement together. Publication rechecks the pair under lock.
 use crate::{Error, Options, Result, ingest, options, sink::staged::Stage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
@@ -420,6 +420,10 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
             previous = existing_digest(output)?;
             let interrupted = check_pair(&db, hash, &previous)?;
             if args.recover && !interrupted {
+                // A crash after rename can leave the old checksum pending.
+                // Once we confirm the new archive, retire that checksum too.
+                db.execute_batch("DELETE FROM pending; COMMIT")
+                    .map_err(invalid)?;
                 return Ok(false);
             }
             if interrupted && !args.quiet {

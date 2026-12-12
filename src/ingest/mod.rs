@@ -2335,6 +2335,11 @@ fn merge(
     // SAFETY: the chunks' slices cover all `total` places, and each was written.
     unsafe { features.set_len(total) };
     // --generate-ids: the id is the sequence number + 1
+    // Without explicit IDs join_sparse leaves this column unallocated.
+    // Reserve it once before filling in the generated IDs, even on disk.
+    if ids.is_empty() && chunks.iter().any(|c| !c.generate_ids.is_empty()) {
+        ids.reserve_exact(total);
+    }
     let mut first = 0;
     for (c, &n) in chunks.iter().zip(&feature_counts) {
         for &i in &c.generate_ids {

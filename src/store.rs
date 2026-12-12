@@ -1436,6 +1436,9 @@ pub fn set_sparse<T: Copy + Default + PartialEq>(column: &mut Buf<T>, i: usize, 
         return;
     }
     if column.len() <= i {
+        // Buf::resize reserves exactly. Grow geometrically for successive
+        // writes so a file-backed column isn't remapped for every feature.
+        column.reserve(i + 1 - column.len());
         column.resize(i + 1, T::default());
     }
     column[i] = v;
@@ -1444,6 +1447,23 @@ pub fn set_sparse<T: Copy + Default + PartialEq>(column: &mut Buf<T>, i: usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_columns_grow_in_batches_and_keep_gaps_zeroed() {
+        let mut ids = Buf::new();
+        set_sparse(&mut ids, 1000, 0u64);
+        assert_eq!(ids.capacity(), 0);
+        let mut growths = 0;
+        for i in 0..1024 {
+            let before = ids.capacity();
+            set_sparse(&mut ids, 2 * i, i as u64 + 1);
+            growths += usize::from(ids.capacity() != before);
+        }
+        assert!(growths < 20);
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(id, if i % 2 == 0 { (i / 2 + 1) as u64 } else { 0 });
+        }
+    }
 
     #[test]
     fn sort_features_in_place_permutes_sparse_columns() {

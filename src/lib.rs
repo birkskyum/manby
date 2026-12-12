@@ -83,6 +83,7 @@ pub mod stats;
 pub mod store;
 #[doc(hidden)]
 pub mod tiler;
+mod update;
 
 /// tippecanoe-rs, for the types of its that the options have.
 pub use tippecanoe;
@@ -132,14 +133,18 @@ pub fn tile_options(
 /// Reads the inputs, tiles them and writes the tileset that `options` describes.
 pub fn run(options: &Options) -> Result<Summary> {
     let mut profile = options.profile.then(profile::Profile::new);
-    let summary = run_inner(options, &mut profile)?;
+    let summary = run_inner(options, None, &mut profile)?;
     if let Some(p) = profile {
         p.finish(summary.features, summary.tiles, None);
     }
     Ok(summary)
 }
 
-fn run_inner(options: &Options, profile: &mut Option<profile::Profile>) -> Result<Summary> {
+fn run_inner(
+    options: &Options,
+    prepared: Option<&update::Build>,
+    profile: &mut Option<profile::Profile>,
+) -> Result<Summary> {
     let mut o = options.clone();
     for w in o.resolve()? {
         eprintln!("{}", w);
@@ -150,7 +155,9 @@ fn run_inner(options: &Options, profile: &mut Option<profile::Profile>) -> Resul
     buf::set_budget(budget, std::path::Path::new(&o.tmpdir));
 
     let sink = sink::open(
-        &o.output,
+        prepared
+            .and_then(|b| b.staged.as_ref())
+            .unwrap_or(&o.output),
         &sink::SinkSettings {
             force: o.force,
             allow_existing: o.forcetable,
@@ -165,7 +172,10 @@ fn run_inner(options: &Options, profile: &mut Option<profile::Profile>) -> Resul
         },
     )?;
 
-    let mut store = ingest::read_inputs(&o)?;
+    let mut store = match prepared {
+        Some(b) => ingest::prepared::read(&o, b)?,
+        None => ingest::read_inputs(&o)?,
+    };
     if let Some(p) = profile {
         p.mark("ingest");
     }
@@ -190,7 +200,12 @@ fn run_inner(options: &Options, profile: &mut Option<profile::Profile>) -> Resul
         });
         (s, zoom, ranges)
     });
-    let stats = tiler::tile_with(&store, &topts, sink.as_ref())?;
+    let stats = tiler::tile_with_cache(
+        &store,
+        &topts,
+        sink.as_ref(),
+        prepared.filter(|b| b.staged.is_some()),
+    )?;
 
     if let Some(p) = profile {
         p.mark("tile");
@@ -239,7 +254,7 @@ fn run_inner(options: &Options, profile: &mut Option<profile::Profile>) -> Resul
         None => inputs.extra(),
     };
     drop(store);
-    if stats.incomplete && sink.replacing() {
+    if stats.incomplete && (sink.replacing() || prepared.is_some()) {
         return Err(crate::Error::new(
             tippecanoe::errors::EXIT_INCOMPLETE,
             "Incomplete build, keeping existing archive",

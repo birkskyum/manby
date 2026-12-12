@@ -172,6 +172,94 @@ fn streamed_members_and_profile() {
     assert_eq!(w.tiles("file.pmtiles"), w.tiles("parallel.pmtiles"));
 }
 
+#[test]
+fn update_moves_deletes_and_rolls_back() {
+    let w = Work::new();
+    let updated = point(1, 30, 30).replace("place 1", "updated");
+    let edits = format!(
+        "{}{}{{\"type\":\"Feature\",\"id\":3,\"geometry\":null}}\n",
+        point(2, -30, 47),
+        point(4, -120, 30)
+    );
+    w.write("edits.geojsonl", edits);
+    w.write(
+        "full.geojsonl",
+        format!("{updated}{}{}", point(2, -30, 47), point(4, -120, 30)),
+    );
+    for ext in ["mbtiles", "pmtiles"] {
+        let name = format!("world.{ext}");
+        let fresh = format!("fresh.{ext}");
+        let cmd = "-q -l places -z4";
+        w.ok(&format!("{cmd} --updatable -o {name} in.geojsonl"));
+        let before = w.read(&name);
+        let bad = format!("{}{{\"type\":\"Feature\",\"id\":5}}\n", point(5, 10, 10));
+        w.run(&format!("update {name} -"), bad.as_bytes(), false);
+        assert_eq!(w.read(&name), before);
+        let out = w.run(&format!("update {name} -"), updated.as_bytes(), true);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Tile passes reused ")
+                && !stderr.contains("reused 0,")
+                && !stderr.contains("rebuilt 0"),
+            "{stderr}"
+        );
+        w.ok(&format!("update {name} edits.geojsonl"));
+        w.ok(&format!("{cmd} -o {fresh} full.geojsonl"));
+        assert_eq!(w.tiles(&name), w.tiles(&fresh));
+        w.write(&name, b"another archive");
+        w.run(&format!("update {name} edits.geojsonl"), &[], false);
+        assert_eq!(w.read(&name), b"another archive");
+    }
+}
+
+#[test]
+fn updated_zoom_thresholds_match_a_full_build() {
+    let w = Work::new();
+    let mut base = String::new();
+    let mut more = String::new();
+    for i in 0..160 {
+        base += &point(i, -165 + (i % 53) as i32, 15 + (i % 41) as i32);
+        more += &point(160 + i, 120 + (i % 21) as i32, 15 + (i % 13) as i32);
+    }
+    let flags = "-q -z4 -l places -O30 --drop-densest-as-needed";
+    w.run(
+        &format!("--updatable {flags} -o world.pmtiles -"),
+        base.as_bytes(),
+        true,
+    );
+    let out = w.run("update world.pmtiles -q --profile -", more.as_bytes(), true);
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(report["profile"]["zoom_retries"].as_u64().unwrap() > 0);
+    let repeat = w.run("update world.pmtiles -q --profile -", b"", true);
+    let report: serde_json::Value = serde_json::from_slice(&repeat.stderr).unwrap();
+    let profile = &report["profile"];
+    assert!(profile["tile_passes_reused"].as_u64().unwrap() > 0);
+    assert_eq!(profile["tile_passes_rebuilt"], 0);
+    w.run(
+        &format!("{flags} -o fresh.pmtiles"),
+        (base + &more).as_bytes(),
+        true,
+    );
+    assert_eq!(w.tiles("world.pmtiles"), w.tiles("fresh.pmtiles"));
+}
+
+#[test]
+fn shards_share_read_only_projected_features() {
+    let w = Work::new();
+    let input = String::from_utf8(w.read("in.geojsonl")).unwrap()
+        + r#"{"type":"Feature","properties":{"k":true},"geometry":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]]]}}"#;
+    w.write("in.geojsonl", input);
+    w.ok("prepare -l places -z4 -o data.manby in.geojsonl");
+    w.ok("-q -l places -z4 -o reference.pmtiles in.geojsonl");
+    fs::remove_file(w.0.join("in.geojsonl")).unwrap();
+    let before = w.read("data.manby");
+    w.ok("build data.manby -q --shard 0/2 -o a.pmtiles");
+    w.ok("build data.manby -q --shard 1/2 -o b.pmtiles");
+    w.ok("merge -q -o merged.pmtiles a.pmtiles b.pmtiles");
+    assert_eq!(before, w.read("data.manby"));
+    assert_eq!(w.tiles("merged.pmtiles"), w.tiles("reference.pmtiles"));
+}
+
 #[cfg(feature = "mlt")]
 #[test]
 fn mlt_decode_and_overzoom() {
@@ -228,4 +316,28 @@ fn streamed_collection_splits_only_between_features() {
     assert_eq!(profile["profile"]["features"], 115);
     assert_eq!(profile["profile"]["phases"][0]["temp_write_bytes"], 0);
     assert_eq!(w.tiles("reference.pmtiles"), w.tiles("incoming.pmtiles"));
+}
+
+#[test]
+fn store_rejects_duplicate_ids_and_unsupported_recipes() {
+    let w = Work::new();
+    let source = point(5, 0, 0) + &point(5, 12, 12);
+    w.run(
+        "--updatable -q -z1 -o dup.pmtiles -",
+        source.as_bytes(),
+        false,
+    );
+    assert!(!w.0.join("dup.pmtiles").exists());
+    assert!(!w.0.join("dup.pmtiles.manby").exists());
+    w.ok("prepare -z1 -o store.manby in.geojsonl");
+    let db = rusqlite::Connection::open(w.0.join("store.manby")).unwrap();
+    db.execute(
+        "UPDATE meta SET recipe=?",
+        [r#"["--output=surprise.pmtiles"]"#],
+    )
+    .unwrap();
+    drop(db);
+    w.run("build store.manby -o regular.pmtiles", &[], false);
+    assert!(!w.0.join("surprise.pmtiles").exists());
+    assert!(!w.0.join("regular.pmtiles").exists());
 }

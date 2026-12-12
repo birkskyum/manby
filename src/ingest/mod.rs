@@ -26,6 +26,7 @@ pub mod geojson;
 pub mod gpkg;
 pub mod h3;
 pub mod json;
+pub(crate) mod prepared;
 pub mod remote;
 pub mod serialize;
 pub mod serialized;

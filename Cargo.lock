@@ -1552,6 +1552,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustc-hash",
+ "serde",
  "serde_json",
  "tikv-jemallocator",
  "tiny_http",

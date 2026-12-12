@@ -1532,6 +1532,10 @@ fn usage(argv0: &str, status: i32) -> Error {
     if msg.ends_with('\n') {
         msg.pop();
     }
+    if status == 0 {
+        msg.push_str("\n\n");
+        msg.push_str(crate::update::USAGE);
+    }
     Error::new(status, msg)
 }
 

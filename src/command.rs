@@ -32,6 +32,14 @@ fn result(argv: &[String]) -> crate::Result<bool> {
         // under tile-join's name, manby is tile-join
         let commandline = tippecanoe::text::format_commandline(argv);
         join(crate::join::args::parse_args(argv, commandline))
+    } else if matches!(subcommand, "prepare" | "build" | "update")
+        || argv
+            .iter()
+            .skip(1)
+            .take_while(|s| s.as_str() != "--")
+            .any(|s| s == "--updatable")
+    {
+        crate::update::command(argv)
     } else if subcommand == "stats" {
         crate::stats::parse_args(&after("stats"))
             .and_then(|o| crate::stats::stats(&o))

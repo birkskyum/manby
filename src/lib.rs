@@ -220,6 +220,12 @@ pub fn run(options: &Options) -> Result<Summary> {
         None => inputs.extra(),
     };
     drop(store);
+    if stats.incomplete && sink.replacing() {
+        return Err(crate::Error::new(
+            tippecanoe::errors::EXIT_INCOMPLETE,
+            "Incomplete build, keeping existing archive",
+        ));
+    }
     sink.finish_with(&metadata, &extra)?;
 
     Ok(Summary {

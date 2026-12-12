@@ -4,7 +4,13 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use arrow_array::{
+    ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+};
+use parquet::arrow::ArrowWriter;
 
 struct Work(PathBuf);
 
@@ -75,7 +81,12 @@ impl Work {
             let db = rusqlite::Connection::open(self.0.join(name)).unwrap();
             db.prepare("SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles")
                 .unwrap()
-                .query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))
+                .query_map([], |r| {
+                    // MBTiles stores TMS rows. Compare both formats in XYZ.
+                    let z: u8 = r.get(0)?;
+                    let y: u32 = r.get(2)?;
+                    Ok(((z, r.get(1)?, (1u32 << z) - 1 - y), r.get(3)?))
+                })
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap()
@@ -98,6 +109,248 @@ fn gzip(input: &[u8]) -> Vec<u8> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(input).unwrap();
     gz.finish().unwrap()
+}
+
+fn wkb(x: f64) -> Vec<u8> {
+    let mut g = vec![1, 1, 0, 0, 0];
+    g.extend(x.to_le_bytes());
+    g.extend(30f64.to_le_bytes());
+    g
+}
+
+fn parquet(w: &Work, name: &str, ids: ArrayRef, rows: &[(Option<Vec<u8>>, Option<&str>)]) {
+    let geom = BinaryArray::from_iter(rows.iter().map(|r| r.0.as_deref()));
+    let labels = StringArray::from_iter(rows.iter().map(|r| r.1));
+    let batch = RecordBatch::try_from_iter([
+        ("key", ids),
+        ("label", Arc::new(labels) as ArrayRef),
+        ("geometry", Arc::new(geom) as ArrayRef),
+    ])
+    .unwrap();
+    let file = fs::File::create(w.0.join(name)).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    // Split edits across row groups, including successive writes to one ID.
+    for i in 0..rows.len() {
+        writer.write(&batch.slice(i, 1)).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+}
+
+#[test]
+fn geoparquet_updates_match_full_builds() {
+    let w = Work::new();
+    let old = (Some(wkb(0.)), Some("old"));
+    let moved = (Some(wkb(-135.)), Some("Zürich"));
+    let kept = (Some(wkb(46.)), None);
+    let added = (Some(wkb(60.)), Some("new"));
+    let ids = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+    parquet(
+        &w,
+        "places.geoparquet",
+        ids(vec![1, i64::MAX, 2]),
+        &[old.clone(), kept.clone(), (Some(wkb(10.)), None)],
+    );
+    parquet(
+        &w,
+        "edits.parquet",
+        ids(vec![1, 2, 3, 1]),
+        &[old, (None, None), added.clone(), moved.clone()],
+    );
+    parquet(
+        &w,
+        "result.parquet",
+        ids(vec![1, i64::MAX, 3]),
+        &[moved, kept, added],
+    );
+    let opts = "-q -z5 -r1 --use-attribute-for-id=key";
+    for ext in ["pmtiles", "mbtiles"] {
+        let name = format!("out.{ext}");
+        let before = format!("before.{ext}");
+        let after = format!("after.{ext}");
+        w.ok(&format!("{opts} -o {before} places.geoparquet"));
+        w.ok(&format!("{opts} -l places -o {after} result.parquet"));
+        assert_ne!(w.tiles(&before), w.tiles(&after));
+        w.ok(&format!("{opts} --updatable -o {name} places.geoparquet"));
+        assert_eq!(w.tiles(&name), w.tiles(&before));
+        w.ok(&format!("update -q {name} edits.parquet"));
+        assert_eq!(w.tiles(&name), w.tiles(&after));
+    }
+}
+
+#[test]
+fn geoparquet_rejects_ambiguous_ids_and_rolls_back_bad_edits() {
+    let w = Work::new();
+    let row = (Some(wkb(12.)), None);
+    let ids = |v: Vec<Option<i64>>| Arc::new(Int64Array::from(v)) as ArrayRef;
+    let one = || ids(vec![Some(1)]);
+    let create = "-q -z3 --updatable -o out.pmtiles";
+    let with_id = format!("{create} --use-attribute-for-id key in.parquet");
+    parquet(&w, "in.parquet", one(), std::slice::from_ref(&row));
+    w.run(&format!("{create} in.parquet"), &[], false);
+    w.run(
+        &format!("{create} --use-attribute-for-id=missing in.parquet"),
+        &[],
+        false,
+    );
+    parquet(
+        &w,
+        "in.parquet",
+        ids(vec![Some(1), Some(1)]),
+        &[row.clone(), row.clone()],
+    );
+    w.run(&with_id, &[], false);
+    parquet(&w, "in.parquet", one(), &[(None, None)]);
+    w.run(&with_id, &[], false);
+    parquet(&w, "in.parquet", one(), std::slice::from_ref(&row));
+    w.ok(&with_id);
+    let before = w.read("out.pmtiles");
+    w.run("update out.pmtiles in.geojsonl", &[], false);
+    let edit = "update out.pmtiles bad.parquet";
+    for id in [
+        ids(vec![None]),
+        ids(vec![Some(0)]),
+        ids(vec![Some(-1)]),
+        Arc::new(Float64Array::from(vec![1.])),
+        Arc::new(UInt64Array::from(vec![u64::MAX])),
+    ] {
+        parquet(&w, "bad.parquet", id, std::slice::from_ref(&row));
+        w.run(edit, &[], false);
+    }
+    for (key, geom) in [
+        (4, None),                                  // unknown delete
+        (1, Some(vec![1, 1])),                      // truncated WKB
+        (1, Some(vec![1, 2, 0, 0, 0, 0, 0, 0, 0])), // empty line
+        (1, Some(vec![1, 7, 0, 0, 0, 0, 0, 0, 0])), // geometry collection
+    ] {
+        parquet(
+            &w,
+            "bad.parquet",
+            ids(vec![Some(2), Some(key)]),
+            &[(Some(wkb(80.)), Some("rollback")), (geom, None)],
+        );
+        w.run(edit, &[], false);
+        assert_eq!(w.read("out.pmtiles"), before);
+    }
+    w.ok("build -q out.pmtiles.manby -o rebuilt.pmtiles");
+    assert_eq!(w.tiles("out.pmtiles"), w.tiles("rebuilt.pmtiles"));
+}
+
+#[test]
+fn prepare_geoparquet_projects_without_an_id_column() {
+    let w = Work::new();
+    w.write(
+        "lines.parquet",
+        include_bytes!("arrow/ne_110m_admin_1_states_provinces_lines-5070.parquet"),
+    );
+    w.ok("prepare -q -z4 -o lines.manby lines.parquet");
+    w.ok("build -q lines.manby -o replay.pmtiles");
+    w.ok("-q -z4 -o direct.pmtiles lines.parquet");
+    assert_eq!(w.tiles("direct.pmtiles"), w.tiles("replay.pmtiles"));
+}
+
+#[test]
+fn strict_budget_is_per_invocation_and_preserves_the_archive_and_store() {
+    let w = Work::new();
+    let strict = "--strict-memory-budget --memory-budget=512M";
+    let tiny = "--strict-memory-budget --memory-budget=1";
+    w.ok(&format!(
+        "-q -z3 {strict} --updatable -o live.pmtiles in.geojsonl"
+    ));
+    w.write("change.geojsonl", point(2, 100, 15));
+    let before = w.read("live.pmtiles");
+    for args in [
+        format!("update -q {tiny} live.pmtiles change.geojsonl"),
+        format!("-q {tiny} -f -o live.pmtiles in.geojsonl"),
+        format!("prepare -q {tiny} -o bad.manby in.geojsonl"),
+        format!("build -q {tiny} live.pmtiles.manby -o bad.mbtiles"),
+    ] {
+        let failure = w.run(&args, &[], false);
+        assert_eq!(failure.status.code(), Some(tippecanoe::errors::EXIT_MEMORY));
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("memory-budget"));
+        assert_eq!(w.read("live.pmtiles"), before);
+        assert!(!w.0.join("bad.manby").exists());
+        assert!(!w.0.join("bad.mbtiles").exists());
+    }
+    w.ok("build -q live.pmtiles.manby -o intact.pmtiles");
+    assert_eq!(w.tiles("live.pmtiles"), w.tiles("intact.pmtiles"));
+    w.ok(&format!("update -q {strict} live.pmtiles change.geojsonl"));
+    assert_ne!(w.tiles("live.pmtiles"), w.tiles("intact.pmtiles"));
+    w.ok(&format!(
+        "build -q {strict} live.pmtiles.manby -o result.mbtiles"
+    ));
+    assert_eq!(w.tiles("live.pmtiles"), w.tiles("result.mbtiles"));
+}
+
+#[test]
+fn strict_budget_rejects_oversized_records_and_rolls_back_earlier_edits() {
+    let w = Work::new();
+    let strict = "--strict-memory-budget --memory-budget=128M";
+    w.ok("-q -z3 --updatable -o live.pmtiles in.geojsonl");
+    let archive = w.read("live.pmtiles");
+    let store = w.read("live.pmtiles.manby");
+    // Apply one valid edit before encountering a line over the 16 MiB limit.
+    let large = point(2, 0, 0).replace("place 2", &"x".repeat(16 << 20));
+    w.write("changes.geojsonl", point(1, 0, 0) + &large);
+    let rejected = |args: &str| {
+        let out = w.run(args, &[], false);
+        assert_eq!(out.status.code(), Some(tippecanoe::errors::EXIT_MEMORY));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("16777216 bytes"));
+    };
+    rejected(&format!("update -q {strict} live.pmtiles changes.geojsonl"));
+    assert_eq!(w.read("live.pmtiles"), archive);
+    assert_eq!(w.read("live.pmtiles.manby"), store);
+    // A store prepared under another budget may already contain a huge
+    // record. It must be refused before SQLite materializes the BLOB.
+    let db = rusqlite::Connection::open(w.0.join("live.pmtiles.manby")).unwrap();
+    db.execute(
+        "UPDATE features SET record=zeroblob(16777217) WHERE seq=(SELECT min(seq) FROM features)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    rejected(&format!(
+        "build -q {strict} live.pmtiles.manby -o large.pmtiles"
+    ));
+    assert!(!w.0.join("large.pmtiles").exists());
+}
+
+#[test]
+fn strict_budget_requires_an_explicit_size_and_protects_existing_files() {
+    let w = Work::new();
+    let failure = w.run(
+        "-q --strict-memory-budget -o new.pmtiles in.geojsonl",
+        &[],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("requires --memory-budget"));
+    assert!(!w.0.join("new.pmtiles").exists());
+    let args = "-q -z2 --strict-memory-budget --memory-budget=512M -o new.pmtiles in.geojsonl";
+    w.ok(args);
+    let first = w.read("new.pmtiles");
+    w.run(args, &[], false);
+    assert_eq!(w.read("new.pmtiles"), first);
+    w.ok(&format!("-f {args}"));
+}
+
+#[test]
+fn prepared_reads_preserve_order_across_worker_counts() {
+    let w = Work::new();
+    // Cross the 4 MiB batch boundary even with a small feature count.
+    let note = format!(r#""note":"{}","n":"#, "x".repeat(640));
+    let features: String = (0..7000)
+        .map(|i| point(i, (i % 280) as i32 - 140, 32).replace("\"n\":", &note))
+        .collect();
+    w.write("many.geojsonl", features);
+    w.ok("prepare -q -r1 -z3 -o many.manby many.geojsonl");
+    for (threads, budget) in [(1, "16M"), (4, "128M")] {
+        w.ok(&format!(
+            "build -q --threads={threads} --memory-budget={budget} many.manby -o {threads}.pmtiles"
+        ));
+    }
+    w.ok("-q -r1 -z3 -o fresh.pmtiles many.geojsonl");
+    assert_eq!(w.tiles("1.pmtiles"), w.tiles("4.pmtiles"));
+    assert_eq!(w.tiles("1.pmtiles"), w.tiles("fresh.pmtiles"));
 }
 
 #[test]

@@ -6,6 +6,28 @@ After `cargo build --release` and `bench/fetch-data.sh`, run `python3 bench/upda
 
 For other workloads use `python3 bench/updates.py bench/data/cb_2023_us_tract_500k.geojsonl --zoom 10` or `python3 bench/updates.py bench/data/points4m.geojsonl --zoom 12`. Allow temporary space for two copies of the input, archives and stores.
 
+For GeoParquet, install Python's `pyarrow` and supply a file with a unique positive integer column (`id` by default, or specify `--id-column`). The benchmark streams a revised copy in batches, adding a property to the first feature. Use `--memory-budget` to give each Manby invocation the same memory target. Add `--strict-memory-budget` to fail on a reported overrun, including the initial updatable build and the warm-up.
+
+```sh
+python3 bench/updates.py bench/data/points4m.geojsonl --zoom 10 --threads 8 --memory-budget 64M --strict-memory-budget --runs 1
+```
+
+For example, to exercise a store with 40 million points, use DuckDB with its spatial extension installed. The points generator starts numbering at zero, so add one to each ID.
+
+```sh
+python3 bench/points.py 40000000 > bench/data/points40m.geojsonl
+duckdb :memory: -c "
+  LOAD spatial;
+  COPY (
+    SELECT properties.id + 1 AS id, properties.kind, properties.value,
+           ST_Point(geometry.coordinates[1], geometry.coordinates[2]) AS geometry
+    FROM read_ndjson('bench/data/points40m.geojsonl')
+  ) TO 'bench/data/points40m.parquet' (FORMAT parquet);"
+python3 bench/updates.py bench/data/points40m.parquet --zoom 12 --threads 8 --memory-budget 1G
+```
+
+For a separate compatibility check, `python3 golden/updates.py --geoparquet` uses `pyarrow` and `shapely` to give Manby the same features in GeoParquet that it sends to C++ Tippecanoe as GeoJSON. It compares decompressed tile bytes after each edit batch. Pass `--tippecanoe /path/to/tippecanoe` if needed.
+
 ## Full builds
 
 `fetch-data.sh` downloads the data into `data/` and converts it to newline-delimited GeoJSON:

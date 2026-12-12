@@ -309,12 +309,8 @@ pub fn open_parquet(
         let mask = ProjectionMask::roots(metadata.parquet_schema(), full.columns.clone());
         let (groups, kept) = selected_row_groups(&metadata, &full, bbox);
 
-        let max_by_budget = (budget / (64 << 20)).max(1) as usize;
-        let workers = cfg
-            .o
-            .thread_count()
-            .clamp(1, MAX_PARQUET_WORKERS)
-            .min(max_by_budget)
+        let workers = super::ingest_threads(cfg.o)
+            .min(MAX_PARQUET_WORKERS)
             .min(groups.len());
         let target_bytes = target_batch_bytes(budget, workers);
 
@@ -1664,7 +1660,100 @@ pub fn read_row(
         full_keys,
         full_values,
     };
-    serialize_feature(chunk, cfg, &mut sf, layername);
+    if let Some(records) = &mut chunk.preparing {
+        if sf.geometry.is_empty() {
+            return Err(read_error(fname, "empty geometry in feature store"));
+        }
+        records.push(super::prepared::Projected::capture(sf, layername));
+    } else {
+        serialize_feature(chunk, cfg, &mut sf, layername);
+    }
+    Ok(())
+}
+
+/// Store the projected inputs, including their original typed attributes.
+/// The normal serializer consumes the ID attribute when replaying a record.
+/// Only an explicit null in the geometry array can be a deletion.
+pub(crate) fn store_rows(
+    path: &str,
+    cfg: &Config<'_>,
+    layer: &str,
+    require_id: bool,
+    mut apply: impl FnMut(usize, Option<String>, Option<&[u8]>) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let file = File::open(path).map_err(|e| read_error(path, e))?;
+    let (schema, batches, _) = open_parquet(file, path, cfg, None)?;
+    let table = Table::new(&schema, path, cfg)?;
+    let field = &cfg.o.attribute_for_id;
+    let id_column = if require_id {
+        let mut matches = table.properties.iter().filter(|p| &p.name == field);
+        let Some(property) = matches.next() else {
+            return Err(read_error(path, format!("missing ID column {field:?}")));
+        };
+        let col = property.path[0];
+        if property.path.len() != 1
+            || matches.next().is_some()
+            || !schema.field(col).data_type().is_integer()
+        {
+            return Err(read_error(
+                path,
+                format!("expected one integer ID column {field:?}"),
+            ));
+        }
+        Some(col)
+    } else {
+        None
+    };
+    let mut chunk = Chunk {
+        preparing: Some(Vec::with_capacity(1)),
+        ..Default::default()
+    };
+    let mut buf = Vec::new();
+    let mut n = 0;
+    for batch in batches {
+        let batch = batch.map_err(|e| read_error(path, e))?;
+        let arrays = Resolved::new(&table, &batch);
+        for row in 0..batch.num_rows() {
+            n += 1;
+            let id = if let Some(col) = id_column {
+                // Tippecanoe strips leading zeroes before comparing with a
+                // signed 64-bit ID. Even "0" would remain an attribute.
+                let id = value(batch.column(col).as_ref(), row)
+                    .filter(|v| v.s.parse::<i64>().is_ok_and(|i| i > 0))
+                    .ok_or_else(|| {
+                        read_error(
+                            path,
+                            format!(
+                                "row {n}: expected a positive integer ID in {field:?} up to {}",
+                                i64::MAX
+                            ),
+                        )
+                    })?;
+                Some(id.s)
+            } else {
+                None
+            };
+            if arrays.geometry.is_null(row) {
+                if require_id {
+                    apply(n, id, None)?;
+                }
+                continue;
+            }
+            read_row(&mut chunk, cfg, &table, &arrays, row, path, layer)
+                .map_err(|e| read_error(&e.message, format!("row {n}")))?;
+            let records = chunk.preparing.as_mut().unwrap();
+            if records.len() != 1 {
+                return Err(read_error(
+                    path,
+                    format!("row {n}: unsupported geometry in feature store"),
+                ));
+            }
+            buf.clear();
+            serde_json::to_writer(&mut buf, &records).map_err(|e| read_error(path, e))?;
+            apply(n, id, Some(&buf))?;
+            records.clear();
+        }
+    }
     Ok(())
 }
 

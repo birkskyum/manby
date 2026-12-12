@@ -267,7 +267,10 @@ impl TileInput {
         let mut cursor = layout.cursor(0..layout.runs.len());
         let mut geom = DrawVec::new();
         let mut bbox = [0i64; 4];
+        let mut scanned = 0usize;
         while let Some((fi, gap)) = cursor.next(&mut geom, &mut bbox)? {
+            scanned += 1;
+            crate::buf::scan_checkpoint(scanned);
             let f = &ctx.store.features[fi as usize];
             // Absolute row numbers shift after a deletion. The ordered stream
             // already captures tie breaks. Only input-order modes use seq later.
@@ -999,10 +1002,11 @@ pub fn read_tile(
 
     let chunk_results: Vec<crate::Result<ChunkOut>> = if input.root {
         let groups = split_by_weight(
-            ctx.store
-                .features
-                .iter()
-                .map(|f| f.geom_len as u64 + FEATURE_WEIGHT),
+            ctx.store.features.iter().enumerate().map(|(i, f)| {
+                // Both passes over the root visit the whole mapped store.
+                crate::buf::scan_checkpoint(i + 1);
+                f.geom_len as u64 + FEATURE_WEIGHT
+            }),
             ctx.helpers.width(),
         );
         par_ranges(&ctx.helpers, groups.len(), 1, |r| {
@@ -1275,7 +1279,8 @@ fn assign_dropped(ctx: &Ctx<'_>, rt: &mut ReadTile) {
     let mut count: Vec<i32> = vec![-1; ctx.store.layers.len()];
     let mut prev_not_dropped_index: u64 = 0;
 
-    for c in rt.cands.iter_mut() {
+    for (i, c) in rt.cands.iter_mut().enumerate() {
+        crate::buf::scan_checkpoint(i + 1);
         let f = &ctx.store.features[c.fi as usize];
         let mut dropped;
         if f.tippecanoe_minzoom == -1 {
@@ -1443,9 +1448,7 @@ fn read_chunk(
     let mut n = 0u32;
     loop {
         n = n.wrapping_add(1);
-        if n.is_multiple_of(4096) {
-            crate::buf::relieve();
-        }
+        crate::buf::scan_checkpoint(n as usize);
         geometry.clear();
         let mut bbox = [0i64; 4];
         let (fi, mut gap) = if let Some(r) = root.as_mut() {

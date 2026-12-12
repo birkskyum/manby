@@ -20,12 +20,15 @@ use xxhash_rust::xxh3::Xxh3;
 const VERSION: &str = "manby-store-1";
 const LEGACY: &str = "manby-store-1/0.2.18";
 pub(crate) const USAGE: &str = "Usage:
-  manby prepare -o data.manby [tiling options] input.geojsonl
+  manby prepare -o data.manby [tiling options] input.geojsonl|input.parquet
   manby build data.manby -o output.pmtiles [--shard I/N] [-f]
   manby --updatable -o output.pmtiles [tiling options] input.geojsonl
-  manby update output.pmtiles changes.geojsonl
+  manby --updatable -o output.pmtiles --use-attribute-for-id=FIELD [tiling options] input.parquet
+  manby update output.pmtiles changes.geojsonl|changes.parquet
   manby update --recover output.pmtiles
-Updatable features need unique unsigned integer IDs. Use geometry:null to delete an ID.";
+Use --memory-budget=SIZE [--strict-memory-budget] to control memory per invocation.
+Use unique unsigned GeoJSON IDs or a positive integer GeoParquet ID column.
+Updates use the same format and ID field. A null geometry deletes an ID.";
 
 pub(crate) struct Build {
     pub db: Mutex<Connection>,
@@ -50,6 +53,7 @@ fn safe(arg: &str) -> bool {
             && matches!(
                 key,
                 "--layer"
+                    | "--use-attribute-for-id"
                     | "--name"
                     | "--maximum-zoom"
                     | "--minimum-zoom"
@@ -110,7 +114,7 @@ impl Args {
                 "-q" | "--quiet" => a.quiet = true,
                 "-f" | "--force" => a.force = true,
                 "--recover" => a.recover = true,
-                "--profile" => a.runtime.push(arg.clone()),
+                "--profile" | "--strict-memory-budget" => a.runtime.push(arg.clone()),
                 "-o" | "--output" => a.output = Some(next()?),
                 s if s.starts_with("--output=") => a.output = Some(s[9..].to_owned()),
                 s if s.starts_with("-o") => a.output = Some(s[2..].to_owned()),
@@ -173,6 +177,7 @@ impl Args {
         }
         let mut o = options::parse_args(&argv)?;
         o.force = self.force;
+        o.check_memory()?;
         Ok(o)
     }
 }
@@ -248,13 +253,6 @@ fn edit(
     resolved.resolve()?;
     options::set_tippecanoe_globals(&resolved, resolved.cluster_maxzoom);
     let cfg = ingest::serialize::Config::new(&resolved);
-    let reader: Box<dyn BufRead> = if path == "-" {
-        Box::new(std::io::stdin().lock())
-    } else {
-        Box::new(BufReader::new(
-            File::open(path).map_err(|e| invalid(format!("{path}: {e}")))?,
-        ))
-    };
     let insert = if changes {
         "INSERT INTO features(id,record) VALUES(?,?)
          ON CONFLICT(id) DO UPDATE SET record=excluded.record"
@@ -265,13 +263,101 @@ fn edit(
     let mut remove = db
         .prepare("DELETE FROM features WHERE id=?")
         .map_err(invalid)?;
-    for (n, line) in reader.lines().enumerate() {
-        let err = |msg: String| invalid(format!("{path}:{}: {msg}", n + 1));
-        let line = line.map_err(|e| err(e.to_string()))?;
+    // Both readers apply validated records in input order, in the same
+    // transaction as the tile cache and the archive checksum.
+    let limit = ingest::prepared::record_limit(o);
+    let apply = |n: usize, id: Option<String>, record: Option<&[u8]>| {
+        if n.is_multiple_of(4096) {
+            o.check_memory()?;
+        }
+        let err = |msg: String| invalid(format!("{path}:{n}: {msg}"));
+        if let Some(record) = record {
+            if let Some(max) = limit
+                && record.len() as u64 > max
+            {
+                return Err(ingest::prepared::oversized_record(max));
+            }
+            put.execute(params![id, record])
+                .map_err(|e| err(e.to_string()))?;
+        } else if !changes || id.is_none() {
+            return Err(err("expected a geometry".into()));
+        } else if remove.execute([&id]).map_err(invalid)? == 0 {
+            return Err(err("cannot delete unknown feature id".into()));
+        }
+        Ok(())
+    };
+    if ingest::arrow::is_parquet("", path) {
+        if require_id && o.attribute_for_id.is_empty() {
+            return Err(invalid(if changes {
+                "expected GeoJSONL changes for this store"
+            } else {
+                "updatable GeoParquet needs --use-attribute-for-id=FIELD"
+            }));
+        }
+        ingest::arrow::store_rows(path, &cfg, layer, require_id, apply)?;
+    } else {
+        if !o.attribute_for_id.is_empty() {
+            return Err(invalid(
+                "expected a .parquet or .geoparquet file for --use-attribute-for-id",
+            ));
+        }
+        edit_geojson(path, &cfg, layer, changes, require_id, apply)?;
+    }
+    if !db
+        .query_row("SELECT EXISTS(SELECT 1 FROM features)", [], |r| {
+            r.get::<_, bool>(0)
+        })
+        .map_err(invalid)?
+    {
+        return Err(invalid("a tileset needs at least one feature"));
+    }
+    Ok(())
+}
+
+fn edit_geojson(
+    path: &str,
+    cfg: &ingest::serialize::Config<'_>,
+    layer: &str,
+    changes: bool,
+    require_id: bool,
+    mut apply: impl FnMut(usize, Option<String>, Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    let mut reader: Box<dyn BufRead> = if path == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(BufReader::new(
+            File::open(path).map_err(|e| invalid(format!("{path}: {e}")))?,
+        ))
+    };
+    // Bound the read itself. Checking after lines() would already have
+    // allocated the whole line, even for a stream with no newline.
+    let max = ingest::prepared::record_limit(cfg.o).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    for n in 1.. {
+        let err = |msg: String| invalid(format!("{path}:{n}: {msg}"));
+        bytes.clear();
+        let count = reader
+            .by_ref()
+            .take(max.saturating_add(2))
+            .read_until(b'\n', &mut bytes)
+            .map_err(|e| err(e.to_string()))?;
+        if count == 0 {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        if bytes.len() as u64 > max {
+            return Err(ingest::prepared::oversized_record(max));
+        }
+        let line = std::str::from_utf8(&bytes).map_err(|e| err(e.to_string()))?;
         if line.trim().is_empty() {
             continue;
         }
-        let row: Envelope<'_> = serde_json::from_str(&line).map_err(|e| err(e.to_string()))?;
+        let row: Envelope<'_> = serde_json::from_str(line).map_err(|e| err(e.to_string()))?;
         if row.kind != "Feature" {
             return Err(err("expected one GeoJSON Feature per line".into()));
         }
@@ -285,23 +371,12 @@ fn edit(
             None
         };
         if changes && row.geometry.get() == "null" {
-            if remove.execute([&id]).map_err(invalid)? == 0 {
-                return Err(err("cannot delete unknown feature id".into()));
-            }
+            apply(n, id, None)?;
         } else {
-            let record = ingest::prepared::project(line.as_bytes(), &cfg, layer)
+            let record = ingest::prepared::project(line.as_bytes(), cfg, layer)
                 .map_err(|e| err(e.message))?;
-            put.execute(params![id, record])
-                .map_err(|e| err(e.to_string()))?;
+            apply(n, id, Some(&record))?;
         }
-    }
-    if !db
-        .query_row("SELECT EXISTS(SELECT 1 FROM features)", [], |r| {
-            r.get::<_, bool>(0)
-        })
-        .map_err(invalid)?
-    {
-        return Err(invalid("a tileset needs at least one feature"));
     }
     Ok(())
 }
@@ -368,10 +443,14 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
             return Err(invalid(format!("{output} already exists")));
         }
         let o = args.options(output, &args.recipe)?;
-        let layer = o
-            .layer_name
-            .clone()
-            .unwrap_or_else(|| ingest::layer_name_for(src, output, 0));
+        let layer = o.layer_name.clone().unwrap_or_else(|| {
+            let name = if ingest::arrow::is_parquet("", src) {
+                ingest::arrow::without_extension(src)
+            } else {
+                src
+            };
+            ingest::layer_name_for(name, output, 0)
+        });
         let stage = Stage::new(Path::new(&path))?;
         let db = Connection::open(&stage.path).map_err(invalid)?;
         db.execute_batch(
@@ -414,6 +493,8 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
                 "incompatible store {version}, expected {VERSION}"
             )));
         }
+        let recipe: Vec<String> = serde_json::from_str(&recipe).map_err(invalid)?;
+        let o = args.options(output, &recipe)?;
         if changes {
             db.execute_batch("CREATE TABLE IF NOT EXISTS pending(previous BLOB);")
                 .map_err(invalid)?;
@@ -435,8 +516,6 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
                 db.execute("DELETE FROM cache", []).map_err(invalid)?;
             }
         }
-        let recipe: Vec<String> = serde_json::from_str(&recipe).map_err(invalid)?;
-        let o = args.options(output, &recipe)?;
         (db, None, o, layer, recipe)
     };
     // The archive must stay untouched until the writer, checksum and
@@ -458,6 +537,7 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
             p.mark("prepare");
         }
     }
+    o.check_memory()?;
     let snapshot = if changes {
         let snapshot =
             crate::tiler::cache::Snapshot::load(&db, o.memory_budget()).map_err(invalid)?;
@@ -502,6 +582,8 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
         }
         (s.features, s.tiles)
     };
+    // Until COMMIT, dropping the connection rolls back edits and cache writes.
+    o.check_memory()?;
     let db = b.db.into_inner().unwrap();
     db.execute_batch("COMMIT").map_err(invalid)?;
     db.close().map_err(|(_, e)| invalid(e))?;

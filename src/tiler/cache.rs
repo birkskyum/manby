@@ -218,6 +218,7 @@ fn fingerprint(recipe: u128, ctx: &Ctx<'_>, rt: &ReadTile, mp: &MakeParams) -> [
     let mut scratch = DrawVec::new();
     let store = ctx.store;
     for (i, c) in rt.cands.iter().enumerate() {
+        crate::buf::scan_checkpoint(i + 1);
         (c.dropped, c.elided_before, c.geom_len).hash(&mut h);
         if !rt.gaps.is_empty() {
             rt.gap(i).hash(&mut h);

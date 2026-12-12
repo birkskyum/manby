@@ -114,6 +114,7 @@ pub(super) fn read(
     let mut stopped = false;
     let progress = PhaseProgress::from_options(o);
     loop {
+        o.check_memory()?;
         let n = match reader.read(&mut block) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) if compressed => {

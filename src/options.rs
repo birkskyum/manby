@@ -99,6 +99,9 @@ pub struct Options {
     /// fit goes to temporary files. None means half of the memory available at
     /// start (respecting Linux cgroup limits), capped at half of physical memory.
     pub memory_budget: Option<u64>,
+    /// `--strict-memory-budget`: fail before publication if the process's
+    /// peak resident memory exceeds the explicit budget.
+    pub strict_memory_budget: bool,
     /// `--profile`: report build diagnostics as JSON on stderr.
     pub profile: bool,
     /// Deprecated no-op; `--as-needed-per-tile` enables the fast per-tile path.
@@ -344,6 +347,7 @@ impl Default for Options {
             quiet: false,
             threads: 0,
             memory_budget: None,
+            strict_memory_budget: false,
             profile: false,
             fast: false,
             as_needed_per_tile: false,
@@ -595,6 +599,16 @@ impl Options {
     pub fn memory_budget(&self) -> u64 {
         self.memory_budget
             .unwrap_or_else(crate::mem::default_memory_budget)
+    }
+
+    pub(crate) fn check_memory(&self) -> crate::Result<()> {
+        if self.strict_memory_budget {
+            let budget = self.memory_budget.ok_or_else(|| {
+                Error::new(EXIT_ARGS, "--strict-memory-budget requires --memory-budget")
+            })?;
+            crate::mem::check_peak(budget)?;
+        }
+        Ok(())
     }
 
     /// The sources in tippecanoe's order: the `-L` sources, then the input
@@ -1469,6 +1483,7 @@ fn long_options_orig() -> Vec<LongOption> {
         opt("threads", REQ, b'~'),
         opt("profile", NO, b'~'),
         opt("memory-budget", REQ, b'~'),
+        opt("strict-memory-budget", NO, b'~'),
         opt("tile-format", REQ, b'~'),
         opt("mlt-profile", REQ, b'~'),
         opt("bbox", REQ, b'~'),
@@ -1821,6 +1836,7 @@ pub fn parse_args(argv: &[String]) -> crate::Result<Options> {
                         o.threads = require_int(&optarg, "Threads", &argv0)?.max(0) as usize
                     }
                     "profile" => o.profile = true,
+                    "strict-memory-budget" => o.strict_memory_budget = true,
                     "memory-budget" => match parse_size(arg) {
                         Some(n) if n > 0 => o.memory_budget = Some(n),
                         _ => {

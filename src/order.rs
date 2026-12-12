@@ -298,6 +298,7 @@ fn order1(
         let mut dupes: usize = 0;
 
         for ip in 1..indices as usize {
+            crate::buf::scan_checkpoint(ip + 1);
             let (here, before) = (features[ip].ix, features[ip - 1].ix);
             if here != before {
                 // https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford's_online_algorithm
@@ -552,7 +553,8 @@ fn guess_basezoom_droprate(
     let mut tile = [GuessTile::default(); MAX_ZOOM as usize + 1];
     let mut max = [GuessTile::default(); MAX_ZOOM as usize + 1];
 
-    for f in features {
+    for (i, f) in features.iter().enumerate() {
+        crate::buf::scan_checkpoint(i + 1);
         let (xx, yy) = decode(f.ix);
 
         for z in 0..=MAX_ZOOM {
@@ -739,7 +741,8 @@ fn assign_minzooms(
     let drop_denser = o.drop_denser;
 
     if drop_denser == 0 {
-        for f in features.iter_mut() {
+        for (i, f) in features.iter_mut().enumerate() {
+            crate::buf::scan_checkpoint(i + 1);
             f.feature_minzoom =
                 calc_feature_minzoom(f.ix, f.t as i32, &mut ds, maxzoom, gamma, o) as i8;
         }
@@ -748,13 +751,15 @@ fn assign_minzooms(
 
     // The features that --drop-denser does not take keep the minimum zoom
     // that the merge gave them, which is 0 for the types it does not drop.
-    for f in features.iter_mut() {
+    for (i, f) in features.iter_mut().enumerate() {
+        crate::buf::scan_checkpoint(i + 1);
         f.feature_minzoom = 0;
     }
 
     let mut ddv: Vec<(u64, usize)> = Vec::new();
     let mut previndex: u64 = 0;
     for (ip, f) in features.iter_mut().enumerate() {
+        crate::buf::scan_checkpoint(ip + 1);
         let t = f.t as i32;
         if t == VT_POINT
             || (o.additional.get(A_LINE_DROP) && t == VT_LINE)

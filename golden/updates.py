@@ -36,6 +36,21 @@ def run(binary, flags, rows):
                    env={**os.environ, "TIPPECANOE_MAX_THREADS": "4"})
 
 
+def parquet(path, rows):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from shapely.geometry import shape
+
+    geo = {"version": "1.0.0", "primary_column": "geom",
+           "columns": {"geom": {"encoding": "WKB", "geometry_types": []}}}
+    schema = pa.schema([("id", pa.int64()), ("label", pa.string()), ("value", pa.int64()),
+                        ("active", pa.bool_()), ("geom", pa.binary())],
+                       metadata={"geo": json.dumps(geo)})
+    features = [{"id": r["id"], **r.get("properties", {}),
+                 "geom": shape(r["geometry"]).wkb if r["geometry"] else None} for r in rows]
+    pq.write_table(pa.Table.from_pylist(features, schema=schema), path, row_group_size=50)
+
+
 def tiles(path):
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
         return {(z, x, (1 << z) - 1 - y):
@@ -51,10 +66,24 @@ def check(args, directory, seed, recipe):
     fresh = directory / "fresh.mbtiles"
     reference = directory / "tippecanoe.mbtiles"
     flags = ["-q", "-l", "test", *recipe.split()]
+
+    def manby(options, rows):
+        if args.geoparquet:
+            path = directory / "rows.parquet"
+            parquet(path, rows)
+            if options[0] != "update":
+                options.append("--use-attribute-for-id=id")
+            run(args.manby, [*options, path], [])
+        else:
+            # Store commands require a path. A normal build defaults to stdin.
+            if options[0] in ("update", "--updatable"):
+                options.append("-")
+            run(args.manby, options, rows)
+
     for step in range(4):
         print(f"seed={seed} options={recipe} step={step}", flush=True)
         if step == 0:
-            run(args.manby, ["--updatable", *flags, "-o", incremental, "-"], rows.values())
+            manby(["--updatable", *flags, "-o", incremental], rows.values())
         else:
             changes = []
             for key in rng.sample(list(rows), 3):
@@ -65,9 +94,9 @@ def check(args, directory, seed, recipe):
             changes.append({"id": key, "type": "Feature", "geometry": None})
             rows[300 + step] = feature(rng, 300 + step)
             changes.append(rows[300 + step])
-            run(args.manby, ["update", "-q", incremental, "-"], changes)
+            manby(["update", "-q", incremental], changes)
         run(args.tippecanoe, [*flags, "-f", "-o", reference], rows.values())
-        run(args.manby, [*flags, "-f", "-o", fresh], rows.values())
+        manby([*flags, "-f", "-o", fresh], rows.values())
         expected = tiles(reference)
         if not expected:
             raise AssertionError("empty reference tileset")
@@ -85,6 +114,8 @@ if __name__ == "__main__":
     parser.add_argument("--manby", default="target/release/manby")
     parser.add_argument("--tippecanoe", default="tippecanoe")
     parser.add_argument("--seed", type=int, action="append")
+    parser.add_argument("--geoparquet", action="store_true",
+                        help="feed Manby equivalent GeoParquet rows (requires pyarrow and shapely)")
     args = parser.parse_args()
     for seed in args.seed or [218, 219]:
         for recipe in ("-z6 -r1", "-z5", "-z5 -O45 --drop-densest-as-needed",

@@ -7,15 +7,29 @@ import BarChart from '../../../components/BarChart.astro';
 import { charts } from '../../../data/benchmarks';
 
 
-manby keeps its features in memory, which is much of why it is fast, and its peak memory in default mode is below tippecanoe's on every macOS benchmark. For inputs larger than memory, `--memory-budget` bounds it. The default is half of the memory available at start (respecting Linux cgroup limits), capped at half of physical memory.
+Manby keeps features in memory for speed. Use `--memory-budget` to set a target for resident memory. The default is half of the memory available at start (respecting Linux cgroup limits), capped at half of physical memory.
 
 ```sh
 manby --memory-budget=1G -zg --drop-densest-as-needed -o points.pmtiles points40m.geojsonl
 ```
 
-Past the budget, the features, tile metadata, and tile data live in unlinked temporary files in the `-t` directory, mapped into memory and laid out in the order the tiling reads them, and manby keeps its resident memory near the budget. Under a budget, the tiles being made take most of what is resident, so the biggest tiles run together only as far as half of the budget allows.
+For large builds, Manby spills features, tile metadata and tile data to temporary files in the `-t` directory. It releases mapped pages as memory fills. With a small budget, it starts earlier, runs fewer workers at once and spills smaller buffers. The extra disk traffic can slow down a build.
 
-`--memory-budget` is a soft target for the process's memory rather than a hard OS limit: active in-flight tile working sets, small hash tables, and the operating system's page cache for temporary files can sit above it. Set it with some headroom below your machine's free memory (or container limit).
+By default, `--memory-budget` is a target. Use `-q --profile` to see the peak resident memory in bytes as `peak_rss_bytes`.
+
+## Fail on a memory overrun
+
+Add `--strict-memory-budget` to require a successful peak memory check before publishing a PMTiles or MBTiles archive.
+
+```sh
+manby --memory-budget=64M --strict-memory-budget -z10 -o points.pmtiles points.geojsonl
+```
+
+Manby checks the operating system's peak resident memory during the run and after assembling the archive. If the reported peak exceeds the budget, or the system cannot report it, Manby exits with status 108 and discards the staged output. This also protects an existing archive when using `-f`. Strict mode requires an explicit budget and does not support directory output or `--allow-existing`.
+
+For prepared stores and updates, strict mode reserves space for parsing and SQLite by limiting each GeoJSONL line and each encoded store record to one eighth of the budget. For example, a 64 MiB budget allows records up to 8 MiB. Larger records cause exit status 108, even before the process reaches its budget.
+
+The peak covers the process's lifetime. Run each job in a fresh process for a per-job check. A large feature or a tile in progress can temporarily exceed the budget before Manby can stop. For a hard ceiling, set an operating system or container limit and leave room below it for the runtime and file cache.
 
 Inputs several times larger than a 1 GB budget, once each, against tippecanoe 2.82.0.
 

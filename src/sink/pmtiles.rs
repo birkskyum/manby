@@ -335,7 +335,10 @@ impl TileSink for PmtilesSink {
                     };
                     shard.contents.push(content);
                     shard.index.insert(hash, n);
-                    if shard.batch.len() >= SPILL_BATCH {
+                    // All shards can have a pending write at once. Keep their
+                    // combined batch allowance close to the in-memory tile data.
+                    let batch_size = (self.memory_budget / SHARDS).clamp(4096, SPILL_BATCH);
+                    if shard.batch.len() >= batch_size {
                         batch = Some(shard.take_batch(&self.spill_len));
                     }
                     n

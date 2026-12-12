@@ -30,3 +30,19 @@ The tiles are tippecanoe's for both. The [benchmarks](../../reference/benchmarks
 A polygon the size of a province covers millions of tiles at a high zoom, and a zoom level's tiles wait until the level is written. The tiles wait in the temporary file, and each one costs about 60 bytes of memory meanwhile, so the number of tiles does not decide the memory.
 
 Canada's 57,932 census dissemination areas at `-z15` make 46 million tiles, in 318 seconds and 3.3 GB on an M5 Max. The four largest of them alone make 24 million tiles in 1.7 GB, or in 0.8 GB with `--memory-budget=1G`, at 1.6 times the time.
+
+## Piped and compressed input
+
+GeoJSON on standard input and in gzip files is read in windows. Manby recognizes gzip on standard input and accepts concatenated gzip members. For GeoJSONL, a window ends between complete records. A FeatureCollection with its type before the features array can also be processed in sections.
+
+An unusually large feature, an unrecognized collection layout or a long gap between compatible parallel read boundaries can spill to a private scratch file under `-t`. In the worst case this can take as much disk space as the uncompressed input. The parser still needs working memory for individual features.
+
+## Profile a build
+
+```sh
+manby -q --profile -z12 -o roads.pmtiles roads.geojsonl.gz 2>profile.json
+```
+
+On success, Manby writes one line of JSON to standard error. Warnings may also appear on that stream. The `profile.phases` array reports elapsed seconds, end-of-phase resident memory, major page faults and temporary bytes written. The summary includes the process peak resident set in bytes, tile and zoom retries, feature count and tile count. Unavailable operating system measurements are `null`.
+
+`temp_write_bytes` counts explicit writes to Manby's temporary storage, including compressed spills. It excludes mapped writes, persistent feature stores, the output archive and writes performed by the operating system. Use it to locate work within the build. Device-level write counters measure a different quantity.

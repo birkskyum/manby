@@ -1659,6 +1659,7 @@ impl<'d, 's> Driver<'d, 's> {
         }
 
         if again {
+            crate::profile::zoom_retry();
             level.pass += 1;
             level.spawn_limits.clear();
             let th = level.th;
@@ -2042,6 +2043,9 @@ fn run_task(ctx: &Ctx<'_>, t: Task, tx: &Sender<Done>) -> crate::Result<Done> {
             record: 0,
             tile: false,
         });
+    }
+    if t.pass > 0 {
+        crate::profile::tile_retry();
     }
     let mut result = make_tile(ctx, &rt, &t.mp);
     drop(rt);

@@ -30,6 +30,7 @@ pub mod remote;
 pub mod serialize;
 pub mod serialized;
 pub mod shapefile;
+mod stream;
 pub mod supercluster;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -207,27 +208,6 @@ fn segments(data: &[u8], start: usize, end: usize, cpus: usize, sep: u8) -> Vec<
     segs
 }
 
-/// The chunks of tippecanoe's streaming parallel read: each ends at the
-/// first 2000-byte read boundary past 10 MB that ends in a separator.
-fn stream_chunks(data: &[u8], sep: u8) -> Vec<(usize, usize)> {
-    const READ_BUF: usize = 2000;
-    const PARSE_MIN: usize = 10000000;
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut p = READ_BUF;
-    while p < data.len() {
-        if p - start > PARSE_MIN && data[p - 1] == sep {
-            out.push((start, p));
-            start = p;
-        }
-        p += READ_BUF;
-    }
-    if start < data.len() {
-        out.push((start, data.len()));
-    }
-    out
-}
-
 fn parse_range(
     data: &[u8],
     range: (usize, usize),
@@ -262,6 +242,10 @@ struct UnitConsumer<'a> {
     reading_name: &'a str,
     stderr: &'a mut Vec<u8>,
     once: &'a mut HashSet<&'static str>,
+    line_base: i32,
+    found_base: i64,
+    found: i64,
+    stopped: bool,
     rank_in_unit: Vec<i64>,
     unit_sums: Vec<(f64, f64)>,
     read_now: i64,
@@ -272,6 +256,8 @@ struct UnitConsumer<'a> {
 }
 
 struct Checkpoint {
+    found: i64,
+    stopped: bool,
     chunks: usize,
     dist_sum: f64,
     dist_count: usize,
@@ -298,6 +284,10 @@ impl<'a> UnitConsumer<'a> {
             reading_name,
             stderr,
             once,
+            line_base: 0,
+            found_base: 0,
+            found: 0,
+            stopped: false,
             rank_in_unit: vec![0; n],
             unit_sums: vec![(0.0, 0.0); n],
             read_now: 0,
@@ -311,6 +301,8 @@ impl<'a> UnitConsumer<'a> {
         self.staged_messages = Some(Vec::new());
         self.staged_stats.clear();
         Checkpoint {
+            found: self.found,
+            stopped: self.stopped,
             chunks: self.parts.chunks.len(),
             dist_sum: self.parts.dist_sum,
             dist_count: self.parts.dist_count,
@@ -333,7 +325,13 @@ impl<'a> UnitConsumer<'a> {
                 );
             }
         }
-        print_messages(self.stderr, self.reading_name, extra_messages, 0, self.once);
+        print_messages(
+            self.stderr,
+            self.reading_name,
+            extra_messages,
+            self.line_base,
+            self.once,
+        );
         flush(self.stderr);
         for (layer, stats) in std::mem::take(&mut self.staged_stats) {
             let into = self.parts.stats.entry(layer).or_default();
@@ -357,11 +355,16 @@ impl<'a> UnitConsumer<'a> {
         self.parts.dist_sum = cp.dist_sum;
         self.parts.dist_count = cp.dist_count;
         self.parts.area_sum = cp.area_sum;
+        self.found = cp.found;
+        self.stopped = cp.stopped;
         self.read_now = cp.read_now;
         self.rank_in_unit[cp.unit] = cp.rank;
     }
 
     fn push(&mut self, u: usize, mut chunk: Chunk, line_offset: i32) -> crate::Result<()> {
+        self.stopped |= chunk.error.is_some() || chunk.fatal.is_some();
+        self.found += chunk.found_features;
+        let line_offset = line_offset + self.line_base;
         if let Some(staged) = self.staged_messages.as_mut() {
             for m in std::mem::take(&mut chunk.messages) {
                 staged.push((line_offset, m));
@@ -739,7 +742,7 @@ fn read_units(
     let show_progress = show_progress && ranges.len() > 1;
     let wave_size = (threads * 2).max(8);
 
-    let mut found_features = vec![0i64; units.len()];
+    let mut found_features = vec![consumer.found_base; units.len()];
     let mut line_offset = vec![0i32; units.len()];
     let mut stopped = vec![false; units.len()];
 
@@ -839,6 +842,7 @@ fn read_units(
 }
 
 /// Everything read so far, before it is merged into the store.
+#[derive(Default)]
 struct Parts {
     chunks: Vec<Accepted>,
     /// Per accepted chunk: the `seq` of its first feature.
@@ -872,26 +876,6 @@ impl Parts {
             }
         }
     }
-}
-
-/// Reads all of standard input, or a file that cannot be mapped.
-fn read_all(r: &mut dyn Read, fname: &str, gz: bool) -> crate::Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    r.read_to_end(&mut raw)
-        .map_err(|e| Error::new(EXIT_READ, format!("{}: {}", fname, os_message(&e))))?;
-    if gz && raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
-        let mut out = Vec::new();
-        let mut d = flate2::read::MultiGzDecoder::new(&raw[..]);
-        d.read_to_end(&mut out).map_err(|_| {
-            Error::new(
-                EXIT_READ,
-                format!("{}: Error reading compressed data", fname),
-            )
-        })?;
-        return Ok(out);
-    }
-    // zlib reads data that is not gzipped as it is
-    Ok(raw)
 }
 
 /// Opens a source: the mapped file, or None if tippecanoe would read it as a stream.
@@ -1236,43 +1220,25 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
                 (units, b'\n', Data::Map(m))
             }
         } else {
-            let gz = src.file.len() > 3 && src.file.ends_with(".gz");
-            let bytes = match file {
-                Some(mut f) => read_all(&mut f, &reading_name, gz)?,
-                None => read_all(&mut std::io::stdin().lock(), &reading_name, gz)?,
-            };
-            if bytes.first() == Some(&0x1E) {
-                read_parallel_this = 0x1E;
-            }
-            if read_parallel_this != 0 {
-                // Read in chunks, each parsed in parallel segments.
-                let mut units = Vec::new();
-                let mut initial_offset = overall_offset;
-                for (cs, ce) in stream_chunks(&bytes, read_parallel_this) {
-                    let segs = segments(&bytes, cs, ce, cpus, read_parallel_this);
-                    for i in 0..cpus {
-                        units.push(Unit {
-                            start: segs[i],
-                            end: segs[i + 1],
-                            seq_base: (segs[i] - cs) as i64 + initial_offset,
-                            segment: true,
-                            reader: i as u16,
-                        });
-                    }
-                    initial_offset += (ce - cs) as i64;
+            let mut stdin;
+            let mut file = file;
+            let input: &mut dyn Read = match file.as_mut() {
+                Some(f) => f,
+                None => {
+                    stdin = std::io::stdin().lock();
+                    &mut stdin
                 }
-                overall_offset += bytes.len() as i64;
-                (units, read_parallel_this, Data::Owned(bytes))
-            } else {
-                let units = vec![Unit {
-                    start: 0,
-                    end: bytes.len(),
-                    seq_base: overall_offset,
-                    segment: false,
-                    reader: 0,
-                }];
-                (units, b'\n', Data::Owned(bytes))
-            }
+            };
+            stream::read(
+                input,
+                &reading,
+                &layer_names,
+                &mut parts,
+                &mut overall_offset,
+                &mut once,
+                &mut stderr,
+            )?;
+            continue;
         };
 
         let mapped = matches!(data, Data::Map(_));

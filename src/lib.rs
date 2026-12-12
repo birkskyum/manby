@@ -73,6 +73,7 @@ pub mod options;
 pub mod order;
 pub mod overzoom;
 mod pool;
+mod profile;
 pub mod serve;
 pub mod shard;
 #[doc(hidden)]
@@ -130,6 +131,15 @@ pub fn tile_options(
 
 /// Reads the inputs, tiles them and writes the tileset that `options` describes.
 pub fn run(options: &Options) -> Result<Summary> {
+    let mut profile = options.profile.then(profile::Profile::new);
+    let summary = run_inner(options, &mut profile)?;
+    if let Some(p) = profile {
+        p.finish(summary.features, summary.tiles, None);
+    }
+    Ok(summary)
+}
+
+fn run_inner(options: &Options, profile: &mut Option<profile::Profile>) -> Result<Summary> {
     let mut o = options.clone();
     for w in o.resolve()? {
         eprintln!("{}", w);
@@ -156,7 +166,13 @@ pub fn run(options: &Options) -> Result<Summary> {
     )?;
 
     let mut store = ingest::read_inputs(&o)?;
-    let plan = order::order(&mut store, &o)?;
+    if let Some(p) = profile {
+        p.mark("ingest");
+    }
+    let plan = order::order_profiled(&mut store, &o, profile)?;
+    if let Some(p) = profile {
+        p.mark("plan");
+    }
     options::set_tippecanoe_globals(&o, plan.cluster_maxzoom);
 
     let mut topts = tile_options(&o, &plan, &store);
@@ -176,6 +192,9 @@ pub fn run(options: &Options) -> Result<Summary> {
     });
     let stats = tiler::tile_with(&store, &topts, sink.as_ref())?;
 
+    if let Some(p) = profile {
+        p.mark("tile");
+    }
     // The tiler can also extend the zoom levels beyond the plan.
     let minzoom = plan.minzoom;
     let maxzoom = stats.maxzoom;

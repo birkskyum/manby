@@ -99,6 +99,8 @@ pub struct Options {
     /// fit goes to temporary files. None means half of the memory available at
     /// start (respecting Linux cgroup limits), capped at half of physical memory.
     pub memory_budget: Option<u64>,
+    /// `--profile`: report build diagnostics as JSON on stderr.
+    pub profile: bool,
     /// Deprecated no-op; `--as-needed-per-tile` enables the fast per-tile path.
     #[deprecated(note = "no-op; --as-needed-per-tile enables the fast per-tile path")]
     pub fast: bool,
@@ -342,6 +344,7 @@ impl Default for Options {
             quiet: false,
             threads: 0,
             memory_budget: None,
+            profile: false,
             fast: false,
             as_needed_per_tile: false,
             shard: None,
@@ -1464,6 +1467,7 @@ fn long_options_orig() -> Vec<LongOption> {
         opt("shard-zoom", REQ, b'~'),
         opt("compression", REQ, b'~'),
         opt("threads", REQ, b'~'),
+        opt("profile", NO, b'~'),
         opt("memory-budget", REQ, b'~'),
         opt("tile-format", REQ, b'~'),
         opt("mlt-profile", REQ, b'~'),
@@ -1781,6 +1785,7 @@ pub fn parse_args(argv: &[String]) -> crate::Result<Options> {
                     "threads" => {
                         o.threads = require_int(&optarg, "Threads", &argv0)?.max(0) as usize
                     }
+                    "profile" => o.profile = true,
                     "memory-budget" => match parse_size(arg) {
                         Some(n) if n > 0 => o.memory_budget = Some(n),
                         _ => {

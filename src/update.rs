@@ -265,12 +265,18 @@ fn edit(
         .map_err(invalid)?;
     // Both readers apply validated records in input order, in the same
     // transaction as the tile cache and the archive checksum.
+    let limit = ingest::prepared::record_limit(o);
     let apply = |n: usize, id: Option<String>, record: Option<&[u8]>| {
         if n.is_multiple_of(4096) {
             o.check_memory()?;
         }
         let err = |msg: String| invalid(format!("{path}:{n}: {msg}"));
         if let Some(record) = record {
+            if let Some(max) = limit
+                && record.len() as u64 > max
+            {
+                return Err(ingest::prepared::oversized_record(max));
+            }
             put.execute(params![id, record])
                 .map_err(|e| err(e.to_string()))?;
         } else if !changes || id.is_none() {
@@ -316,20 +322,42 @@ fn edit_geojson(
     require_id: bool,
     mut apply: impl FnMut(usize, Option<String>, Option<&[u8]>) -> Result<()>,
 ) -> Result<()> {
-    let reader: Box<dyn BufRead> = if path == "-" {
+    let mut reader: Box<dyn BufRead> = if path == "-" {
         Box::new(std::io::stdin().lock())
     } else {
         Box::new(BufReader::new(
             File::open(path).map_err(|e| invalid(format!("{path}: {e}")))?,
         ))
     };
-    for (n, line) in reader.lines().enumerate() {
-        let err = |msg: String| invalid(format!("{path}:{}: {msg}", n + 1));
-        let line = line.map_err(|e| err(e.to_string()))?;
+    // Bound the read itself. Checking after lines() would already have
+    // allocated the whole line, even for a stream with no newline.
+    let max = ingest::prepared::record_limit(cfg.o).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    for n in 1.. {
+        let err = |msg: String| invalid(format!("{path}:{n}: {msg}"));
+        bytes.clear();
+        let count = reader
+            .by_ref()
+            .take(max.saturating_add(2))
+            .read_until(b'\n', &mut bytes)
+            .map_err(|e| err(e.to_string()))?;
+        if count == 0 {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        if bytes.len() as u64 > max {
+            return Err(ingest::prepared::oversized_record(max));
+        }
+        let line = std::str::from_utf8(&bytes).map_err(|e| err(e.to_string()))?;
         if line.trim().is_empty() {
             continue;
         }
-        let row: Envelope<'_> = serde_json::from_str(&line).map_err(|e| err(e.to_string()))?;
+        let row: Envelope<'_> = serde_json::from_str(line).map_err(|e| err(e.to_string()))?;
         if row.kind != "Feature" {
             return Err(err("expected one GeoJSON Feature per line".into()));
         }
@@ -343,11 +371,11 @@ fn edit_geojson(
             None
         };
         if changes && row.geometry.get() == "null" {
-            apply(n + 1, id, None)?;
+            apply(n, id, None)?;
         } else {
             let record = ingest::prepared::project(line.as_bytes(), cfg, layer)
                 .map_err(|e| err(e.message))?;
-            apply(n + 1, id, Some(&record))?;
+            apply(n, id, Some(&record))?;
         }
     }
     Ok(())

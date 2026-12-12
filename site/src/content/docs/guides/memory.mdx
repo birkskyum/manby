@@ -27,6 +27,8 @@ manby --memory-budget=64M --strict-memory-budget -z10 -o points.pmtiles points.g
 
 Manby checks the operating system's peak resident memory during the run and after assembling the archive. If the reported peak exceeds the budget, or the system cannot report it, Manby exits with status 108 and discards the staged output. This also protects an existing archive when using `-f`. Strict mode requires an explicit budget and does not support directory output or `--allow-existing`.
 
+For prepared stores and updates, strict mode reserves space for parsing and SQLite by limiting each GeoJSONL line and each encoded store record to one eighth of the budget. For example, a 64 MiB budget allows records up to 8 MiB. Larger records cause exit status 108, even before the process reaches its budget.
+
 The peak covers the process's lifetime. Run each job in a fresh process for a per-job check. A large feature or a tile in progress can temporarily exceed the budget before Manby can stop. For a hard ceiling, set an operating system or container limit and leave room below it for the runtime and file cache.
 
 Inputs several times larger than a 1 GB budget, once each, against tippecanoe 2.82.0.

@@ -283,6 +283,39 @@ fn strict_budget_is_per_invocation_and_preserves_the_archive_and_store() {
 }
 
 #[test]
+fn strict_budget_rejects_oversized_records_and_rolls_back_earlier_edits() {
+    let w = Work::new();
+    let strict = "--strict-memory-budget --memory-budget=128M";
+    w.ok("-q -z3 --updatable -o live.pmtiles in.geojsonl");
+    let archive = w.read("live.pmtiles");
+    let store = w.read("live.pmtiles.manby");
+    // Apply one valid edit before encountering a line over the 16 MiB limit.
+    let large = point(2, 0, 0).replace("place 2", &"x".repeat(16 << 20));
+    w.write("changes.geojsonl", point(1, 0, 0) + &large);
+    let rejected = |args: &str| {
+        let out = w.run(args, &[], false);
+        assert_eq!(out.status.code(), Some(tippecanoe::errors::EXIT_MEMORY));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("16777216 bytes"));
+    };
+    rejected(&format!("update -q {strict} live.pmtiles changes.geojsonl"));
+    assert_eq!(w.read("live.pmtiles"), archive);
+    assert_eq!(w.read("live.pmtiles.manby"), store);
+    // A store prepared under another budget may already contain a huge
+    // record. It must be refused before SQLite materializes the BLOB.
+    let db = rusqlite::Connection::open(w.0.join("live.pmtiles.manby")).unwrap();
+    db.execute(
+        "UPDATE features SET record=zeroblob(16777217) WHERE seq=(SELECT min(seq) FROM features)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    rejected(&format!(
+        "build -q {strict} live.pmtiles.manby -o large.pmtiles"
+    ));
+    assert!(!w.0.join("large.pmtiles").exists());
+}
+
+#[test]
 fn strict_budget_requires_an_explicit_size_and_protects_existing_files() {
     let w = Work::new();
     let failure = w.run(

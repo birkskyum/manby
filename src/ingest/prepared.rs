@@ -6,6 +6,21 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use tippecanoe::{geometry::Draw, serial::SerialVal};
 
+// The input, parsed values, projected record and SQLite buffers can all
+// overlap. A single feature cannot be split across decoding windows.
+pub(crate) fn record_limit(o: &Options) -> Option<u64> {
+    o.strict_memory_budget.then(|| o.memory_budget() / 8)
+}
+
+pub(crate) fn oversized_record(limit: u64) -> Error {
+    Error::new(
+        EXIT_MEMORY,
+        format!(
+            "Feature store record exceeds {limit} bytes (one eighth of --memory-budget). Increase the budget or reduce the size of the feature."
+        ),
+    )
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Projected {
     layer: String,
@@ -165,10 +180,18 @@ pub(crate) fn read(o: &Options, b: &Build) -> crate::Result<FeatureStore> {
     );
     let cfg = Config::new(o);
     let db = b.db.lock().unwrap();
-    let mut stmt = db
-        .prepare("SELECT record FROM features ORDER BY seq")
+    // SQLite can check the length of a BLOB without reading its contents.
+    // Guard before stepping onto a huge record produced with a larger budget.
+    let limit = record_limit(o);
+    let sql = if limit.is_some() {
+        "SELECT CASE WHEN length(record) <= ?1 THEN record END FROM features ORDER BY seq"
+    } else {
+        "SELECT record FROM features ORDER BY seq"
+    };
+    let mut stmt = db.prepare(sql).map_err(invalid)?;
+    let mut records = stmt
+        .query(rusqlite::params_from_iter(limit.map(|n| n as i64)))
         .map_err(invalid)?;
-    let mut records = stmt.query([]).map_err(invalid)?;
     let window_bytes = (o.memory_budget() / 16).clamp(1 << 18, 64 << 20) as usize;
     // Tiny batches leave many per-column buffers below the spill threshold.
     // Keep batches large enough to spill and reduce concurrency instead.
@@ -178,11 +201,13 @@ pub(crate) fn read(o: &Options, b: &Build) -> crate::Result<FeatureStore> {
         let mut bytes = 0;
         let mut batch = Batch::default();
         while let Some(row) = records.next().map_err(invalid)? {
-            let blob = row
-                .get_ref(0)
-                .map_err(invalid)?
-                .as_blob()
-                .map_err(invalid)?;
+            let record = row.get_ref(0).map_err(invalid)?;
+            if let Some(max) = limit
+                && matches!(record, rusqlite::types::ValueRef::Null)
+            {
+                return Err(oversized_record(max));
+            }
+            let blob = record.as_blob().map_err(invalid)?;
             batch.bytes.extend_from_slice(blob);
             batch.ends.push(batch.bytes.len());
             if batch.bytes.len() >= batch_bytes {

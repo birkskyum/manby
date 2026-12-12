@@ -33,13 +33,9 @@ fn result(argv: &[String]) -> crate::Result<bool> {
         let commandline = tippecanoe::text::format_commandline(argv);
         join(crate::join::args::parse_args(argv, commandline))
     } else if matches!(subcommand, "prepare" | "build" | "update")
-        || argv
-            .iter()
-            .skip(1)
-            .take_while(|s| s.as_str() != "--")
-            .any(|s| s == "--updatable")
+        && !std::path::Path::new(subcommand).is_file()
     {
-        crate::update::command(argv)
+        crate::update::command(subcommand, &argv[2..])
     } else if subcommand == "stats" {
         crate::stats::parse_args(&after("stats"))
             .and_then(|o| crate::stats::stats(&o))
@@ -62,6 +58,9 @@ fn result(argv: &[String]) -> crate::Result<bool> {
         let mut argv = argv.to_vec();
         if subcommand == "tippecanoe" {
             argv.remove(1);
+        }
+        if crate::options::take_updatable(&mut argv) {
+            return crate::update::command("--updatable", &argv[1..]);
         }
         crate::options::parse_args(&argv)
             .and_then(|options| crate::run(&options))

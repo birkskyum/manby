@@ -1511,6 +1511,40 @@ fn getopt_string(long_options: &[LongOption]) -> String {
     s
 }
 
+fn tiling_options() -> Vec<LongOption> {
+    let mut options = strip_usage_headings(&long_options_orig());
+    // Accepted as a hidden deprecated no-op so existing scripts keep working.
+    options.push(opt("fast", NO, b'~'));
+    options
+}
+
+/// Only dispatch the store command for an actual option. A literal
+/// `--updatable` can also be a layer name, an option value or a file.
+pub(crate) fn take_updatable(argv: &mut Vec<String>) -> bool {
+    if !argv.iter().skip(1).any(|arg| arg == "--updatable") {
+        return false;
+    }
+    let mut options = tiling_options();
+    let short = getopt_string(&options);
+    let updatable = options.len();
+    options.push(opt("updatable", NO, b'~'));
+    let mut args = argv.clone();
+    let mut g = Getopt::new();
+    g.opterr = false;
+    let mut index = 0;
+    loop {
+        let code = g.getopt_long(&mut args, &short, &options, Some(&mut index));
+        if code == -1 {
+            return false;
+        }
+        // getopt has only permuted arguments preceding this option.
+        if code == b'~' as i32 && index == updatable && argv[g.optind - 1] == "--updatable" {
+            argv.remove(g.optind - 1);
+            return true;
+        }
+    }
+}
+
 /// The usage message, as an error with `status`.
 fn usage(argv0: &str, status: i32) -> Error {
     let forms = ["[options] [file.json ...]"];
@@ -1569,10 +1603,7 @@ pub fn parse_args(argv: &[String]) -> crate::Result<Options> {
         ..Default::default()
     };
 
-    let long_options_orig = long_options_orig();
-    let mut long_options = strip_usage_headings(&long_options_orig);
-    // Accepted as a hidden deprecated no-op so existing scripts keep working.
-    long_options.push(opt("fast", NO, b'~'));
+    let long_options = tiling_options();
     let getopt_str = getopt_string(&long_options);
 
     let mut out_mbtiles: Option<String> = None;

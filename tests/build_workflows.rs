@@ -101,6 +101,28 @@ fn gzip(input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn store_commands_do_not_capture_tippecanoe_inputs_or_option_values() {
+    let w = Work::new();
+    w.ok("-q -z1 -l places -o reference.pmtiles in.geojsonl");
+    for name in ["prepare", "build", "update"] {
+        w.write(name, w.read("in.geojsonl"));
+        w.ok(&format!("{name} -q -z1 -l places -o {name}.pmtiles"));
+        assert_eq!(
+            w.tiles(&format!("{name}.pmtiles")),
+            w.tiles("reference.pmtiles")
+        );
+    }
+    w.ok("-q -z1 -l --updatable -o plain.pmtiles in.geojsonl");
+    assert!(!w.0.join("plain.pmtiles.manby").exists());
+    w.ok("-q -z1 -l --updatable --updatable -o stored.pmtiles in.geojsonl");
+    assert!(w.0.join("stored.pmtiles.manby").is_file());
+    assert_eq!(w.tiles("plain.pmtiles"), w.tiles("stored.pmtiles"));
+    w.write("--updatable", w.read("in.geojsonl"));
+    w.ok("-q -z1 -l places -o literal.pmtiles -- --updatable");
+    assert_eq!(w.tiles("literal.pmtiles"), w.tiles("reference.pmtiles"));
+}
+
+#[test]
 fn force_publishes_only_after_success() {
     let w = Work::new();
     for ext in ["mbtiles", "pmtiles"] {
@@ -130,8 +152,8 @@ fn force_publishes_only_after_success() {
 fn streamed_members_and_profile() {
     let w = Work::new();
     let mut input = Vec::new();
-    for i in 0..280 {
-        let line = point(i, i as i32 % 171, 25);
+    for i in 0..550 {
+        let line = point(i, i as i32 % 171, 25).replace(&format!("\"id\":{i},"), "");
         input.extend_from_slice(line.trim().as_bytes());
         input.resize((i as usize + 1) * 20000 - 1, b' ');
         input.push(b'\n');
@@ -140,12 +162,12 @@ fn streamed_members_and_profile() {
     let mut gz = gzip(&input[..12345]);
     gz.extend(gzip(&input[12345..]));
     w.write("in.json.gz", &gz);
-    let cmd = "-q -l places -z2 --memory-budget=64M --generate-ids";
+    let cmd = "-q -l places -z2 -r1 --memory-budget=64M --generate-ids --preserve-input-order";
     w.ok(&format!("{cmd} -o reference.pmtiles plain.json"));
     let out = w.run(&format!("{cmd} --profile -o pipe.pmtiles"), &gz, true);
     let json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
     let p = &json["profile"];
-    assert_eq!(p["features"], 280);
+    assert_eq!(p["features"], 550);
     assert!(p["tiles"].as_u64().unwrap() > 0);
     for key in [
         "peak_rss_bytes",
@@ -170,6 +192,18 @@ fn streamed_members_and_profile() {
     w.ok(&format!("{cmd} -P -o file.pmtiles in.json.gz"));
     w.run(&format!("{cmd} -P -o parallel.pmtiles"), &input, true);
     assert_eq!(w.tiles("file.pmtiles"), w.tiles("parallel.pmtiles"));
+    // Tippecanoe 2.82, two readers. Each 20,000-byte record ends in a newline.
+    // A new parallel read begins after row 501, just past 10 MB. Each reader's
+    // starting ID depends on the byte offset, including in the second read.
+    let mut tile = tippecanoe::mvt::MvtTile::default();
+    assert!(tile.decode(&w.tiles("parallel.pmtiles")[&(0, 0, 0)], &mut false));
+    let ids: Vec<_> = tile.layers[0].features.iter().map(|f| f.id).collect();
+    let expected: Vec<_> = (1..=251)
+        .chain(5_020_000..5_020_250)
+        .chain(10_020_001..10_020_026)
+        .chain(10_520_000..10_520_024)
+        .collect();
+    assert_eq!(ids, expected);
 }
 
 #[test]

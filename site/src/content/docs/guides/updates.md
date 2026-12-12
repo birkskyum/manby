@@ -46,6 +46,7 @@ Each shard reads the projected features and does its own ordering and zoom plann
 
 ## Scope and recovery
 
+- When the first argument is `prepare`, `build` or `update` and a file with that name exists in the working directory, Manby treats it as an input file. This keeps existing Tippecanoe commands working. Run the corresponding store command from a directory without that file.
 - This experimental format accepts one GeoJSONL input in longitude and latitude. The store uses the Manby version that created it. Keep your original input and change history for upgrades.
 - Set tiling options at creation. Supported options include `-l`, `-n`, `-z` (including `-zg`), `-Z`, `-r`, `-B`, `-b`, `-d`, `-D`, `-m`, `-M`, `-O`, `--drop-densest-as-needed`, `--drop-smallest-as-needed`, `--drop-fraction-as-needed`, `--coalesce-densest-as-needed`, `--as-needed-per-tile`, `--extend-zooms-if-still-dropping`, `--tile-format`, `--mlt-profile` and `--compression`. Unsupported options fail before the build. Each invocation can set `--threads`, `--memory-budget`, `--profile` and `-q`.
 - Use a new store path when starting over. Manby refuses to overwrite a store, even with `-f`. A regular archive lacks the original features needed for updates.

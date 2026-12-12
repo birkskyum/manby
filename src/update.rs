@@ -272,25 +272,15 @@ fn archive(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn command(argv: &[String]) -> Result<bool> {
-    let cmd = argv[1].as_str();
-    if argv.iter().any(|s| s == "--help" || s == "-h") {
+pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
+    if input.iter().any(|s| s == "--help" || s == "-h") {
         println!("{USAGE}");
         return Ok(false);
     }
     let prepare = cmd == "prepare";
     let build = cmd == "build";
     let changes = cmd == "update";
-    let mut input = argv[if prepare || build || changes { 2 } else { 1 }..].to_vec();
-    if !prepare && !build && !changes {
-        input.remove(
-            input
-                .iter()
-                .position(|s| s == "--updatable")
-                .ok_or_else(|| invalid(USAGE))?,
-        );
-    }
-    let mut args = Args::parse(&input, build)?;
+    let mut args = Args::parse(input, build)?;
     if args.paths.len() != if changes { 2 } else { 1 }
         || (changes && args.output.is_some())
         || ((changes || build) && !args.recipe.is_empty())

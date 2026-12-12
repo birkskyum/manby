@@ -151,26 +151,34 @@ fn run_inner(
     }
     // TRANSITIONAL: see set_tippecanoe_globals.
     options::set_tippecanoe_globals(&o, o.cluster_maxzoom);
+    o.check_memory()?;
     let budget = o.memory_budget();
+    // Resolve the default once. Changing free memory while the run is
+    // underway must not give each phase a different allowance.
+    o.memory_budget = Some(budget);
+    o.threads = o.thread_count().min((budget / (32 << 20)).max(1) as usize);
     buf::set_budget(budget, std::path::Path::new(&o.tmpdir));
 
-    let sink = sink::open(
-        prepared
-            .and_then(|b| b.staged.as_ref())
-            .unwrap_or(&o.output),
-        &sink::SinkSettings {
-            force: o.force,
-            allow_existing: o.forcetable,
-            tile_compression: !o.prevent.get(P_TILE_COMPRESSION),
-            tmpdir: o.tmpdir.clone().into(),
-            memory_budget: (budget / 64).clamp(1 << 20, 16 << 20) as usize,
-            program: o.program.clone(),
-            tile_format: o.tile_format,
-            progress: tiler::Progress::from_options(&o),
-            progress_interval: o.progress_interval,
-            ..Default::default()
-        },
-    )?;
+    let output = prepared
+        .and_then(|b| b.staged.as_ref())
+        .unwrap_or(&o.output);
+    let settings = sink::SinkSettings {
+        force: o.force,
+        allow_existing: o.forcetable,
+        tile_compression: !o.prevent.get(P_TILE_COMPRESSION),
+        tmpdir: o.tmpdir.clone().into(),
+        memory_budget: (budget / 64).clamp(1 << 20, 16 << 20) as usize,
+        program: o.program.clone(),
+        tile_format: o.tile_format,
+        progress: tiler::Progress::from_options(&o),
+        progress_interval: o.progress_interval,
+        ..Default::default()
+    };
+    let sink = if o.strict_memory_budget {
+        sink::staged::checked(output, &settings, budget)?
+    } else {
+        sink::open(output, &settings)?
+    };
 
     let mut store = match prepared {
         Some(b) => ingest::prepared::read(&o, b)?,
@@ -179,10 +187,12 @@ fn run_inner(
     if let Some(p) = profile {
         p.mark("ingest");
     }
+    o.check_memory()?;
     let plan = order::order_profiled(&mut store, &o, profile)?;
     if let Some(p) = profile {
         p.mark("plan");
     }
+    o.check_memory()?;
     options::set_tippecanoe_globals(&o, plan.cluster_maxzoom);
 
     let mut topts = tile_options(&o, &plan, &store);
@@ -210,6 +220,7 @@ fn run_inner(
     if let Some(p) = profile {
         p.mark("tile");
     }
+    o.check_memory()?;
     // The tiler can also extend the zoom levels beyond the plan.
     let minzoom = plan.minzoom;
     let maxzoom = stats.maxzoom;

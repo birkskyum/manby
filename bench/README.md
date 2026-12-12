@@ -6,7 +6,11 @@ After `cargo build --release` and `bench/fetch-data.sh`, run `python3 bench/upda
 
 For other workloads use `python3 bench/updates.py bench/data/cb_2023_us_tract_500k.geojsonl --zoom 10` or `python3 bench/updates.py bench/data/points4m.geojsonl --zoom 12`. Allow temporary space for two copies of the input, archives and stores.
 
-For GeoParquet, install Python's `pyarrow` and supply a file with a unique positive integer column (`id` by default, or specify `--id-column`). The benchmark streams a revised copy in batches, adding a property to the first feature. Use `--memory-budget` to give each Manby invocation the same memory target.
+For GeoParquet, install Python's `pyarrow` and supply a file with a unique positive integer column (`id` by default, or specify `--id-column`). The benchmark streams a revised copy in batches, adding a property to the first feature. Use `--memory-budget` to give each Manby invocation the same memory target. Add `--strict-memory-budget` to fail on a reported overrun, including the initial updatable build and the warm-up.
+
+```sh
+python3 bench/updates.py bench/data/points4m.geojsonl --zoom 10 --threads 8 --memory-budget 64M --strict-memory-budget --runs 1
+```
 
 For example, to exercise a store with 40 million points, use DuckDB with its spatial extension installed. The points generator starts numbering at zero, so add one to each ID.
 

@@ -67,6 +67,8 @@ impl Drop for Stage {
 struct Replacement {
     sink: Box<dyn TileSink>,
     stage: Stage,
+    limit: Option<u64>,
+    force: bool,
 }
 
 pub(crate) fn archive(path: &str, output: &Output) -> Result<(Stage, Output)> {
@@ -99,10 +101,35 @@ pub(crate) fn archive(path: &str, output: &Output) -> Result<(Stage, Output)> {
     Ok((stage, staged))
 }
 
+/// Even a new archive must wait for the memory check after final assembly.
+pub(crate) fn checked(
+    output: &Output,
+    settings: &SinkSettings,
+    budget: u64,
+) -> Result<Box<dyn TileSink>> {
+    let path = match output {
+        Output::Pmtiles(path) | Output::Mbtiles(path) if !settings.allow_existing => path,
+        _ => {
+            return Err(Error::new(
+                tippecanoe::errors::EXIT_ARGS,
+                "--strict-memory-budget requires an archive output without --allow-existing",
+            ));
+        }
+    };
+    if !settings.force && fs::symlink_metadata(path).is_ok() {
+        return Err(Error::new(
+            tippecanoe::errors::EXIT_EXISTS,
+            format!("{path} already exists"),
+        ));
+    }
+    replace(path, output, settings, Some(budget))
+}
+
 pub(super) fn replace(
     path: &str,
     output: &Output,
     settings: &SinkSettings,
+    limit: Option<u64>,
 ) -> Result<Box<dyn TileSink>> {
     let (stage, staged) = archive(path, output)?;
     let sink = super::open(
@@ -112,11 +139,19 @@ pub(super) fn replace(
             ..settings.clone()
         },
     )?;
-    Ok(Box::new(Replacement { sink, stage }))
+    Ok(Box::new(Replacement {
+        sink,
+        stage,
+        limit,
+        force: settings.force,
+    }))
 }
 
 impl TileSink for Replacement {
     fn write_tile(&self, z: u8, x: u32, y: u32, data: &[u8]) -> Result<()> {
+        if let Some(limit) = self.limit {
+            crate::mem::check_peak(limit)?;
+        }
         self.sink.write_tile(z, x, y, data)
     }
     fn erase_zoom(&self, z: u8) -> Result<()> {
@@ -130,7 +165,17 @@ impl TileSink for Replacement {
     }
     fn finish_with(self: Box<Self>, metadata: &Metadata, extra: &[(String, String)]) -> Result<()> {
         self.sink.finish_with(metadata, extra)?;
-        self.stage.publish()
+        if let Some(limit) = self.limit {
+            crate::mem::check_peak(limit)?;
+        }
+        if self.force {
+            self.stage.publish()
+        } else {
+            // Do not overwrite a file created since the initial existence
+            // check. The stage lives in the destination's parent directory.
+            fs::hard_link(&self.stage.path, &self.stage.dest)
+                .map_err(|e| Error::new(EXIT_WRITE, format!("{}: {e}", self.stage.dest.display())))
+        }
     }
     fn replacing(&self) -> bool {
         true

@@ -517,6 +517,7 @@ fn try_read_feature_collection(
     let mut failed = false;
 
     for wave in fc_ranges.chunks(wave_size) {
+        reading.cfg.o.check_memory()?;
         let parsed: Vec<(Chunk, geojson::ArraySliceResult, i32)> = wave
             .par_iter()
             .enumerate()
@@ -749,6 +750,7 @@ fn read_units(
 
     let mut idx = 0usize;
     while idx < ranges.len() {
+        reading.cfg.o.check_memory()?;
         // Gather the next wave of ranges belonging to units that have not stopped.
         let mut wave_indices: Vec<usize> = Vec::with_capacity(wave_size);
         while idx < ranges.len() && wave_indices.len() < wave_size {
@@ -900,7 +902,7 @@ fn open_source(src: &Source) -> Result<(Option<std::fs::File>, Option<memmap2::M
 
 /// Reads every input named in `options` into one store, in input order.
 pub fn read_inputs(options: &Options) -> crate::Result<FeatureStore> {
-    let threads = options.thread_count();
+    let threads = ingest_threads(options);
     let pool = crate::pool::Pool::new(threads)?;
     pool.install(|| read_inputs1(options, threads))
 }
@@ -1845,6 +1847,7 @@ fn read_arrow(
         rows -= take;
         bytes = pending.iter().map(|b| b.get_array_memory_size()).sum();
         read_arrow_window(parts, &now, take, r, &mut numbering, once, stderr)?;
+        r.cfg.o.check_memory()?;
         if done {
             break;
         }
@@ -2025,6 +2028,14 @@ fn flush(stderr: &mut Vec<u8>) {
 /// The merged table, and for each chunk its ids in it.
 type Merged = (Values, Vec<Buf<u32>>);
 
+/// A reader keeps a wave of input on the heap before spilling the finished
+/// columns. Reserve at least 4 MiB per worker in the 1/16 input window.
+/// Smaller batches leave too many short columns below the spill threshold.
+fn ingest_threads(o: &Options) -> usize {
+    o.thread_count()
+        .min((o.memory_budget() / (64 << 20)).max(1) as usize)
+}
+
 /// Interns the entries of every chunk's table in one table, in parallel by
 /// shard. Returns the table and, for each chunk, its ids in the table.
 fn merge_tables(mut tables: Vec<Interner>, budget: u64, threads: usize) -> Merged {
@@ -2059,9 +2070,7 @@ fn merge_tables(mut tables: Vec<Interner>, budget: u64, threads: usize) -> Merge
                         let (ty, b) = t.get(local);
                         ids.push(table.intern(ty, b));
                         seen += 1;
-                        if seen.is_multiple_of(1 << 16) {
-                            crate::buf::relieve();
-                        }
+                        crate::buf::scan_checkpoint(seen);
                     }
                 }
             };
@@ -2284,7 +2293,7 @@ fn merge(
     }
 
     let budget = options.memory_budget();
-    let threads = options.thread_count();
+    let threads = ingest_threads(options);
     let (keys, key_remap) = merge_tables(chunk_keys, budget, threads);
     let (values, value_remap) = merge_tables(chunk_values, budget, threads);
 

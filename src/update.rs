@@ -26,6 +26,7 @@ pub(crate) const USAGE: &str = "Usage:
   manby --updatable -o output.pmtiles --use-attribute-for-id=FIELD [tiling options] input.parquet
   manby update output.pmtiles changes.geojsonl|changes.parquet
   manby update --recover output.pmtiles
+Use --memory-budget=SIZE [--strict-memory-budget] to control memory per invocation.
 Use unique unsigned GeoJSON IDs or a positive integer GeoParquet ID column.
 Updates use the same format and ID field. A null geometry deletes an ID.";
 
@@ -113,7 +114,7 @@ impl Args {
                 "-q" | "--quiet" => a.quiet = true,
                 "-f" | "--force" => a.force = true,
                 "--recover" => a.recover = true,
-                "--profile" => a.runtime.push(arg.clone()),
+                "--profile" | "--strict-memory-budget" => a.runtime.push(arg.clone()),
                 "-o" | "--output" => a.output = Some(next()?),
                 s if s.starts_with("--output=") => a.output = Some(s[9..].to_owned()),
                 s if s.starts_with("-o") => a.output = Some(s[2..].to_owned()),
@@ -176,6 +177,7 @@ impl Args {
         }
         let mut o = options::parse_args(&argv)?;
         o.force = self.force;
+        o.check_memory()?;
         Ok(o)
     }
 }
@@ -264,6 +266,9 @@ fn edit(
     // Both readers apply validated records in input order, in the same
     // transaction as the tile cache and the archive checksum.
     let apply = |n: usize, id: Option<String>, record: Option<&[u8]>| {
+        if n.is_multiple_of(4096) {
+            o.check_memory()?;
+        }
         let err = |msg: String| invalid(format!("{path}:{n}: {msg}"));
         if let Some(record) = record {
             put.execute(params![id, record])
@@ -460,6 +465,8 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
                 "incompatible store {version}, expected {VERSION}"
             )));
         }
+        let recipe: Vec<String> = serde_json::from_str(&recipe).map_err(invalid)?;
+        let o = args.options(output, &recipe)?;
         if changes {
             db.execute_batch("CREATE TABLE IF NOT EXISTS pending(previous BLOB);")
                 .map_err(invalid)?;
@@ -481,8 +488,6 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
                 db.execute("DELETE FROM cache", []).map_err(invalid)?;
             }
         }
-        let recipe: Vec<String> = serde_json::from_str(&recipe).map_err(invalid)?;
-        let o = args.options(output, &recipe)?;
         (db, None, o, layer, recipe)
     };
     // The archive must stay untouched until the writer, checksum and
@@ -504,6 +509,7 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
             p.mark("prepare");
         }
     }
+    o.check_memory()?;
     let snapshot = if changes {
         let snapshot =
             crate::tiler::cache::Snapshot::load(&db, o.memory_budget()).map_err(invalid)?;
@@ -548,6 +554,8 @@ pub(crate) fn command(cmd: &str, input: &[String]) -> Result<bool> {
         }
         (s.features, s.tiles)
     };
+    // Until COMMIT, dropping the connection rolls back edits and cache writes.
+    o.check_memory()?;
     let db = b.db.into_inner().unwrap();
     db.execute_batch("COMMIT").map_err(invalid)?;
     db.close().map_err(|(_, e)| invalid(e))?;

@@ -1153,6 +1153,7 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
         let mut orig_seq = 0usize;
         let mut layer0_has_point = false;
         for (seq, c) in rt.cands.iter().enumerate() {
+            crate::buf::scan_checkpoint(seq + 1);
             if c.elided_before > 0 {
                 orig_seq += c.elided_before as usize;
                 if layer0_has_point {
@@ -2531,7 +2532,10 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
                 None => &mut enc,
             };
 
-            for f in layer_features.iter() {
+            for (i, f) in layer_features.iter().enumerate() {
+                // At low zooms, successive retained features can touch
+                // distant pages of the store and its attribute columns.
+                crate::buf::scan_checkpoint(i + 1);
                 let t = f.t as i32;
 
                 if f.geometry.is_empty() {

@@ -1279,7 +1279,8 @@ fn assign_dropped(ctx: &Ctx<'_>, rt: &mut ReadTile) {
     let mut count: Vec<i32> = vec![-1; ctx.store.layers.len()];
     let mut prev_not_dropped_index: u64 = 0;
 
-    for c in rt.cands.iter_mut() {
+    for (i, c) in rt.cands.iter_mut().enumerate() {
+        crate::buf::scan_checkpoint(i + 1);
         let f = &ctx.store.features[c.fi as usize];
         let mut dropped;
         if f.tippecanoe_minzoom == -1 {
@@ -1447,9 +1448,7 @@ fn read_chunk(
     let mut n = 0u32;
     loop {
         n = n.wrapping_add(1);
-        if n.is_multiple_of(4096) {
-            crate::buf::relieve();
-        }
+        crate::buf::scan_checkpoint(n as usize);
         geometry.clear();
         let mut bbox = [0i64; 4];
         let (fi, mut gap) = if let Some(r) = root.as_mut() {

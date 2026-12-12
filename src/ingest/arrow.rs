@@ -309,12 +309,8 @@ pub fn open_parquet(
         let mask = ProjectionMask::roots(metadata.parquet_schema(), full.columns.clone());
         let (groups, kept) = selected_row_groups(&metadata, &full, bbox);
 
-        let max_by_budget = (budget / (64 << 20)).max(1) as usize;
-        let workers = cfg
-            .o
-            .thread_count()
-            .clamp(1, MAX_PARQUET_WORKERS)
-            .min(max_by_budget)
+        let workers = super::ingest_threads(cfg.o)
+            .min(MAX_PARQUET_WORKERS)
             .min(groups.len());
         let target_bytes = target_batch_bytes(budget, workers);
 

@@ -153,7 +153,7 @@ pub fn open(output: &Output, settings: &SinkSettings) -> crate::Result<Box<dyn T
         && let Output::Pmtiles(path) | Output::Mbtiles(path) = output
         && std::fs::symlink_metadata(path).is_ok()
     {
-        return staged::replace(path, output, settings);
+        return staged::replace(path, output, settings, None);
     }
     match output {
         Output::Pmtiles(path) => Ok(Box::new(pmtiles::PmtilesSink::create(path, settings)?)),

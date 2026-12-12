@@ -171,6 +171,28 @@ pub fn peak_resident() -> Option<u64> {
     }
 }
 
+/// The OS high-water mark includes brief spikes between pager samples.
+/// Fail closed when it is unavailable. It covers the whole process, so
+/// callers wanting a per-job limit should start each job in a fresh process.
+pub(crate) fn check_peak(budget: u64) -> crate::Result<()> {
+    use tippecanoe::errors::EXIT_MEMORY;
+    let peak = peak_resident().ok_or_else(|| {
+        Error::new(
+            EXIT_MEMORY,
+            "--strict-memory-budget requires peak resident memory reporting",
+        )
+    })?;
+    if peak > budget {
+        return Err(Error::new(
+            EXIT_MEMORY,
+            format!(
+                "Peak resident memory of {peak} bytes exceeded --memory-budget of {budget} bytes. Increase the budget or reduce the input size."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Default `--memory-budget`: half of the memory available at start
 /// (respecting Linux cgroup limits), capped at half of physical memory,
 /// or a quarter of physical memory if availability cannot be read.
@@ -484,6 +506,7 @@ pub struct Spool {
     written: RwLock<BTreeMap<u64, Written>>,
     has_written: AtomicBool,
     cache: RwLock<Vec<(u64, Arc<Vec<u8>>)>>,
+    cache_regions: usize,
 }
 
 /// A region being filled.
@@ -506,6 +529,9 @@ impl Spool {
             written: RwLock::new(BTreeMap::new()),
             has_written: AtomicBool::new(false),
             cache: RwLock::new(Vec::new()),
+            // Each live zoom has its own spool. Keep its read cache within
+            // one rest allowance, including when many zooms overlap.
+            cache_regions: (rest.allowance as usize / REGION).clamp(1, CACHED),
         })
     }
 
@@ -706,7 +732,7 @@ impl Spool {
                         if let Some((_, existing)) = cache.iter().find(|(s, _)| *s == start) {
                             existing.clone()
                         } else {
-                            if cache.len() >= CACHED {
+                            if cache.len() >= self.cache_regions {
                                 cache.remove(0);
                             }
                             cache.push((start, b.clone()));
@@ -755,7 +781,7 @@ impl Spool {
                     if let Some((_, existing)) = cache.iter().find(|(s, _)| *s == start) {
                         existing.clone()
                     } else {
-                        if cache.len() >= CACHED {
+                        if cache.len() >= self.cache_regions {
                             cache.remove(0);
                         }
                         cache.push((start, b.clone()));

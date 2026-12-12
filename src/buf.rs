@@ -24,8 +24,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Instant;
 
-/// Vectors smaller than this always take heap memory.
-const FILE_MIN: usize = 64 << 10;
+/// Thousands of short columns can otherwise stay on the heap until the
+/// merge, especially when Arrow batches are split into many segments.
+fn spill_threshold(budget: u64) -> usize {
+    (budget / 8192).clamp(4 << 10, 64 << 10) as usize
+}
+
 /// Maximum untrimmable heap held by large `Buf`s before new/settled buffers
 /// spill to the pager file. Keeps small runs entirely on heap while avoiding
 /// multi-GB untrimmable `RssAnon` pinning on 32–64 GiB hosts.
@@ -40,7 +44,9 @@ const GRANULE: usize = 1 << 16;
 /// buffers (`store.features`, `store.attrs`, `store.geometry`) are swept
 /// round-robin instead of evicting the entire hot working set at once.
 const TRIM_CHUNK: usize = 32 << 20;
-const PAGER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+/// At small budgets a single pass through sparse attributes can fault
+/// in most of the remaining headroom between two normal pager ticks.
+const SMALL_BUDGET: u64 = 256 << 20;
 /// Pause after a full trim sweep that could not bring memory under budget,
 /// so workers do not serialize on useless trims when untrimmable heap dominates.
 const COOLDOWN_US: u64 = 50_000;
@@ -53,7 +59,7 @@ struct Pager {
     budget: AtomicU64,
     /// Whether any file storage is mapped, for a check without the lock.
     mapping: AtomicBool,
-    /// Heap bytes held by vectors of at least `FILE_MIN` bytes.
+    /// Heap bytes held by vectors at or above the spill threshold.
     heap: AtomicU64,
     trims: AtomicU64,
     /// Coalesce memory samples from workers, independently of trim backoff.
@@ -174,7 +180,7 @@ fn place_in_file(bytes: usize) -> bool {
     let budget = PAGER.budget.load(Relaxed);
     let heap_cap = (budget / 8).min(HEAP_CAP_MAX);
     !cfg!(target_family = "wasm")
-        && bytes >= FILE_MIN
+        && bytes >= spill_threshold(budget)
         && budget != u64::MAX
         && PAGER.heap.load(Relaxed) + bytes as u64 > heap_cap
         && !ON_HEAP.get()
@@ -450,7 +456,12 @@ fn punch_hole(f: &File, off: u64, len: usize) {
 
 fn pager() {
     loop {
-        std::thread::sleep(PAGER_INTERVAL);
+        let interval = if budget() < SMALL_BUDGET && PAGER.mapping.load(Relaxed) {
+            200
+        } else {
+            2_000
+        };
+        std::thread::sleep(std::time::Duration::from_micros(interval));
         relieve();
     }
 }
@@ -459,15 +470,14 @@ fn pager() {
 /// Check at the same cadence as the tile reader, keeping the hot loop cheap.
 #[inline]
 pub(crate) fn scan_checkpoint(scanned: usize) {
-    if scanned.is_multiple_of(4096) {
+    if scanned.is_multiple_of(128) && (scanned.is_multiple_of(4096) || budget() < SMALL_BUDGET) {
         relieve();
     }
 }
 
 /// Takes pages of the file storage out of memory if resident memory is
-/// near the budget, until it is down to half. Start at three quarters so
-/// workers have room to make progress while the pager releases pages.
-/// At seven eighths workers wait for an ongoing sweep to finish.
+/// near the budget, until it reaches the lower target. Give small budgets extra
+/// headroom, and have workers wait for an ongoing sweep sooner.
 pub fn relieve() {
     if !PAGER.mapping.load(Relaxed) {
         return;
@@ -482,8 +492,17 @@ pub fn relieve() {
     };
     // A parallel scan can fault in tens of MiB between the pager's ticks.
     // With less headroom, let worker checkpoints sample more frequently.
-    let sample_us = (budget / (512 << 10)).clamp(125, 2_000);
-    let trigger = budget / 4 * 3;
+    let small = budget < SMALL_BUDGET;
+    let sample_us = if small {
+        (budget / (4 << 20)).clamp(16, 64)
+    } else {
+        (budget / (512 << 10)).min(2_000)
+    };
+    let (trigger, target) = if small {
+        (budget / 16 * 9, budget / 8 * 3)
+    } else {
+        (budget / 4 * 3, budget / 2)
+    };
     let trimmable_floor = (budget / 16).min(16 << 20);
     let needs_trim = |m: crate::mem::MemoryUse| {
         m.total > trigger && m.trimmable.is_none_or(|f| f > trimmable_floor)
@@ -492,7 +511,7 @@ pub fn relieve() {
         PAGER.sample_after_us.store(now + sample_us, Relaxed);
         return;
     }
-    let state = if m.total > budget / 8 * 7 {
+    let state = if small || m.total > budget / 8 * 7 {
         Some(PAGER.state.lock().unwrap())
     } else {
         PAGER.state.try_lock().ok()
@@ -515,7 +534,7 @@ pub fn relieve() {
             return;
         }
         s.backoff = None;
-        let reached_target = trim_locked(&mut s, budget / 2, trimmable_floor);
+        let reached_target = trim_locked(&mut s, target, trimmable_floor);
         if !reached_target
             && let Some(after) = crate::mem::memory_use()
             && needs_trim(after)
@@ -870,7 +889,7 @@ impl<T> Buf<T> {
 }
 
 fn count_heap(bytes: usize) -> Kind {
-    if bytes >= FILE_MIN {
+    if bytes >= spill_threshold(budget()) {
         PAGER.heap.fetch_add(bytes as u64, Relaxed);
         Kind::BigHeap
     } else {
@@ -1253,6 +1272,13 @@ impl<T> Drop for FileBufWriter<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_columns_can_spill_under_a_small_budget() {
+        assert_eq!(spill_threshold(64 << 20), 8 << 10);
+        assert_eq!(spill_threshold(1 << 30), 64 << 10);
+        assert_eq!(spill_threshold(u64::MAX), 64 << 10);
+    }
 
     #[test]
     fn trim_backoff_only_applies_to_a_stable_working_set() {

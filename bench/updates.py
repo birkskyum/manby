@@ -98,6 +98,8 @@ def benchmark(args, work):
     runtime = ["-q", "--profile", f"--threads={args.threads}"]
     if args.memory_budget:
         runtime.append(f"--memory-budget={args.memory_budget}")
+    if args.strict_memory_budget:
+        runtime.append("--strict-memory-budget")
     flags = ["-l", "features", f"-z{args.zoom}"]
     if args.input.suffix in (".parquet", ".geoparquet"):
         original, revised, change, undo = parquet_inputs(args, work)
@@ -143,9 +145,12 @@ if __name__ == "__main__":
     parser.add_argument("--zoom", type=int, default=14)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--memory-budget")
+    parser.add_argument("--strict-memory-budget", action="store_true")
     parser.add_argument("--id-column", default="id", help="positive integer ID column for GeoParquet")
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    if args.strict_memory_budget and not args.memory_budget:
+        parser.error("--strict-memory-budget requires --memory-budget")
     if args.runs < 1:
         parser.error("--runs must be positive")
     with tempfile.TemporaryDirectory() as tmp:

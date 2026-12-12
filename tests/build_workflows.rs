@@ -81,7 +81,12 @@ impl Work {
             let db = rusqlite::Connection::open(self.0.join(name)).unwrap();
             db.prepare("SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles")
                 .unwrap()
-                .query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))
+                .query_map([], |r| {
+                    // MBTiles stores TMS rows. Compare both formats in XYZ.
+                    let z: u8 = r.get(0)?;
+                    let y: u32 = r.get(2)?;
+                    Ok(((z, r.get(1)?, (1u32 << z) - 1 - y), r.get(3)?))
+                })
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap()
@@ -242,6 +247,57 @@ fn prepare_geoparquet_projects_without_an_id_column() {
     w.ok("build -q lines.manby -o replay.pmtiles");
     w.ok("-q -z4 -o direct.pmtiles lines.parquet");
     assert_eq!(w.tiles("direct.pmtiles"), w.tiles("replay.pmtiles"));
+}
+
+#[test]
+fn strict_budget_is_per_invocation_and_preserves_the_archive_and_store() {
+    let w = Work::new();
+    let strict = "--strict-memory-budget --memory-budget=512M";
+    let tiny = "--strict-memory-budget --memory-budget=1";
+    w.ok(&format!(
+        "-q -z3 {strict} --updatable -o live.pmtiles in.geojsonl"
+    ));
+    w.write("change.geojsonl", point(2, 100, 15));
+    let before = w.read("live.pmtiles");
+    for args in [
+        format!("update -q {tiny} live.pmtiles change.geojsonl"),
+        format!("-q {tiny} -f -o live.pmtiles in.geojsonl"),
+        format!("prepare -q {tiny} -o bad.manby in.geojsonl"),
+        format!("build -q {tiny} live.pmtiles.manby -o bad.mbtiles"),
+    ] {
+        let failure = w.run(&args, &[], false);
+        assert_eq!(failure.status.code(), Some(tippecanoe::errors::EXIT_MEMORY));
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("memory-budget"));
+        assert_eq!(w.read("live.pmtiles"), before);
+        assert!(!w.0.join("bad.manby").exists());
+        assert!(!w.0.join("bad.mbtiles").exists());
+    }
+    w.ok("build -q live.pmtiles.manby -o intact.pmtiles");
+    assert_eq!(w.tiles("live.pmtiles"), w.tiles("intact.pmtiles"));
+    w.ok(&format!("update -q {strict} live.pmtiles change.geojsonl"));
+    assert_ne!(w.tiles("live.pmtiles"), w.tiles("intact.pmtiles"));
+    w.ok(&format!(
+        "build -q {strict} live.pmtiles.manby -o result.mbtiles"
+    ));
+    assert_eq!(w.tiles("live.pmtiles"), w.tiles("result.mbtiles"));
+}
+
+#[test]
+fn strict_budget_requires_an_explicit_size_and_protects_existing_files() {
+    let w = Work::new();
+    let failure = w.run(
+        "-q --strict-memory-budget -o new.pmtiles in.geojsonl",
+        &[],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("requires --memory-budget"));
+    assert!(!w.0.join("new.pmtiles").exists());
+    let args = "-q -z2 --strict-memory-budget --memory-budget=512M -o new.pmtiles in.geojsonl";
+    w.ok(args);
+    let first = w.read("new.pmtiles");
+    w.run(args, &[], false);
+    assert_eq!(w.read("new.pmtiles"), first);
+    w.ok(&format!("-f {args}"));
 }
 
 #[test]

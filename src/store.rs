@@ -809,6 +809,7 @@ impl FeatureStore {
             let end = (start + run_len).min(n);
             let mut v = Vec::with_capacity(end - start);
             for i in start..end {
+                crate::buf::scan_checkpoint(i + 1);
                 v.push(Row {
                     f: self.features[i],
                     id: if has_ids { self.id(i) } else { 0 },
@@ -1171,9 +1172,7 @@ impl FeatureStore {
                 next += 1;
             }
             a.value = *v;
-            if k % (1 << 16) == 0 {
-                crate::buf::relieve();
-            }
+            crate::buf::scan_checkpoint(k + 1);
         }
         for (original, v) in new_id.iter_mut().enumerate() {
             if *v == u32::MAX {
@@ -1217,9 +1216,7 @@ impl FeatureStore {
             let (start, end) = span(o);
             types[n as usize] = old.types[o];
             lens[n as usize] = (end - start) as u32;
-            if o % (1 << 16) == 0 {
-                crate::buf::relieve();
-            }
+            crate::buf::scan_checkpoint(o + 1);
         }
         types.settle();
 
@@ -1279,37 +1276,58 @@ impl FeatureStore {
             while lo < nv {
                 let b_lo = if lo == 0 { 0 } else { packed.get(lo - 1) };
                 let mut hi = lo + 1;
-                while hi < nv && packed.get(hi) - b_lo <= stage_budget {
+                // Account for both the output bytes and the gather list.
+                // A single long string still gets its own window.
+                let overhead = if inverse.is_some() { 8 } else { 0 };
+                while hi < nv
+                    && packed.get(hi) - b_lo + (hi + 1 - lo) as u64 * overhead <= stage_budget
+                {
                     hi += 1;
                 }
                 let b_hi = packed.get(hi - 1);
                 let b_len = (b_hi - b_lo) as usize;
                 let mut stage: Vec<u8> = Vec::with_capacity(b_len);
                 let to = Shared(stage.as_mut_ptr());
-                let copy = |original: usize, n: usize| {
+                let offset = |n: usize| {
+                    if n == lo {
+                        0
+                    } else {
+                        (packed.get(n - 1) - b_lo) as usize
+                    }
+                };
+                let copy = |original: usize, dest: usize| {
                     let (start, end) = span(original);
-                    let at = if n == 0 { 0 } else { packed.get(n - 1) };
                     // SAFETY: the permutation partitions [b_lo,b_hi) into
                     // disjoint ranges, one per value.
                     let to = &to;
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             old.bytes.as_ptr().add(start),
-                            to.0.add((at - b_lo) as usize),
+                            to.0.add(dest),
                             end - start,
                         )
                     };
                 };
                 if let Some(ids) = &inverse {
-                    ids[lo..hi]
-                        .par_chunks(1 << 14)
+                    // Random lookups can fault in the entire old string pool
+                    // between pager ticks. Read it in source order and scatter
+                    // into the bounded window, just as for geometry above.
+                    let mut gather: Vec<_> = ids[lo..hi]
+                        .iter()
                         .enumerate()
-                        .for_each(|(c, block)| {
-                            for (k, &original) in block.iter().enumerate() {
-                                copy(original as usize, lo + (c << 14) + k);
-                            }
-                            crate::buf::relieve();
-                        });
+                        .map(|(i, &id)| {
+                            // Windows are at most 256 MiB, except a single
+                            // oversized string whose destination is zero.
+                            (id, offset(lo + i) as u32)
+                        })
+                        .collect();
+                    gather.par_sort_unstable_by_key(|&(id, _)| id);
+                    gather.par_chunks(4096).for_each(|block| {
+                        for &(original, dest) in block {
+                            copy(original as usize, dest as usize);
+                        }
+                        crate::buf::relieve();
+                    });
                 } else {
                     // A file-backed pool that fits in one staging window.
                     new_id
@@ -1317,7 +1335,7 @@ impl FeatureStore {
                         .enumerate()
                         .for_each(|(c, block)| {
                             for (k, &n) in block.iter().enumerate() {
-                                copy((c << 14) + k, n as usize);
+                                copy((c << 14) + k, offset(n as usize));
                             }
                             crate::buf::relieve();
                         });
@@ -1447,6 +1465,35 @@ pub fn set_sparse<T: Copy + Default + PartialEq>(column: &mut Buf<T>, i: usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attribute_windows_preserve_first_use_order_and_oversized_values() {
+        let mut store = FeatureStore::default();
+        // The middle string needs a window of its own. The other windows
+        // contain values gathered in a different order from their output.
+        let large = "x".repeat((8 << 20) + 1);
+        let words = ["first", "", large.as_str(), "third", "last"];
+        for (i, word) in words.iter().enumerate() {
+            store
+                .values
+                .append(&[i as i8], &[word.len()], word.as_bytes());
+        }
+        store.attrs.append(
+            [3, 0, 2, 3, 4, 1]
+                .map(|value| Attr { key: 0, value })
+                .to_vec(),
+        );
+        store.number_values_in_order(8 << 20);
+        assert_eq!(
+            store.attrs.iter().map(|a| a.value).collect::<Vec<_>>(),
+            [0, 1, 2, 0, 3, 4]
+        );
+        for (i, original) in [3, 0, 2, 4, 1].into_iter().enumerate() {
+            let v = store.values.get(i as u32);
+            assert_eq!(v.type_, original as i32);
+            assert_eq!(v.s, words[original]);
+        }
+    }
 
     #[test]
     fn sparse_columns_grow_in_batches_and_keep_gaps_zeroed() {

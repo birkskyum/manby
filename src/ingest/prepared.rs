@@ -137,7 +137,7 @@ impl Batch {
 }
 
 pub(crate) fn read(o: &Options, b: &Build) -> crate::Result<FeatureStore> {
-    let threads = o.thread_count();
+    let threads = ingest_threads(o);
     let pool = crate::pool::Pool::new(threads)?;
     let mut parts = Parts::default();
     let layers = vec![b.layer.clone()];
@@ -212,6 +212,7 @@ pub(crate) fn read(o: &Options, b: &Build) -> crate::Result<FeatureStore> {
         for chunk in chunks {
             consumer.push(0, chunk?, 0)?;
         }
+        o.check_memory()?;
         crate::buf::relieve();
     }
     consumer.finish();

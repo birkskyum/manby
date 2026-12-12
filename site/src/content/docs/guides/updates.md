@@ -46,7 +46,11 @@ With zoom-wide dropping such as `--drop-densest-as-needed`, a change can affect 
 
 The writer assembles a new archive, so the work still includes reading the store and writing the output. When the tiles are inexpensive to encode, a full build can be faster. Allow space for the store, cached tiles, SQLite journal and a second archive. Use `-q --profile` to see `branches_reused`, `tile_passes_reused` and `tile_passes_rebuilt`. Reused passes include the passes in skipped branches.
 
-When reading the store, Manby targets one sixteenth of `--memory-budget` for encoded records at a time, between 256 KiB and 64 MiB. At smaller budgets it decodes fewer batches in parallel so the column buffers are large enough to spill to disk. A batch always includes its last complete feature. Large geometries, decoded features and active tiles can bring peak memory above the [memory target](../memory/). Leave headroom when setting a container limit.
+When reading the store, Manby targets one sixteenth of `--memory-budget` for encoded records at a time, between 256 KiB and 64 MiB. At smaller budgets it decodes fewer batches in parallel so the column buffers are large enough to spill to disk. A batch always includes its last complete feature. Use [strict memory checks](../memory/#fail-on-a-memory-overrun) to stop an update if the reported peak exceeds the budget. Manby checks before committing changes to the store and publishing the new archive. The budget and strict mode apply to the current invocation only.
+
+```sh
+manby update --memory-budget=64M --strict-memory-budget world.pmtiles changes.geojsonl
+```
 
 ## Reuse input across machines
 
@@ -65,7 +69,7 @@ Each shard reads the projected features and does its own ordering and zoom plann
 
 - When the first argument is `prepare`, `build` or `update` and a file with that name exists in the working directory, Manby treats it as an input file. This keeps existing Tippecanoe commands working. Run the corresponding store command from a directory without that file.
 - Use longitude and latitude for GeoJSONL. GeoParquet also supports automatic reprojection. Store compatibility depends on the record format. Manby reads stores created by 0.2.18 and upgrades them on the first successful update. Back up both files first. Older releases cannot read the upgraded store. A new encoder version rebuilds cached tiles from the projected features.
-- Set tiling options at creation. Supported options include `-l`, `-n`, `-z` (including `-zg`), `-Z`, `-r`, `-B`, `-b`, `-d`, `-D`, `-m`, `-M`, `-O`, `--drop-densest-as-needed`, `--drop-smallest-as-needed`, `--drop-fraction-as-needed`, `--coalesce-densest-as-needed`, `--as-needed-per-tile`, `--extend-zooms-if-still-dropping`, `--tile-format`, `--mlt-profile` and `--compression`. Unsupported options fail before the build. Each invocation can set `--threads`, `--memory-budget`, `--profile` and `-q`.
+- Set tiling options at creation. Supported options include `-l`, `-n`, `-z` (including `-zg`), `-Z`, `-r`, `-B`, `-b`, `-d`, `-D`, `-m`, `-M`, `-O`, `--drop-densest-as-needed`, `--drop-smallest-as-needed`, `--drop-fraction-as-needed`, `--coalesce-densest-as-needed`, `--as-needed-per-tile`, `--extend-zooms-if-still-dropping`, `--tile-format`, `--mlt-profile` and `--compression`. Unsupported options fail before the build. Each invocation can set `--threads`, `--memory-budget`, `--strict-memory-budget`, `--profile` and `-q`.
 - Use a new store path when starting over. Manby refuses to overwrite a store, even with `-f`. A regular archive lacks the original features needed for updates.
 - Keep one writer per archive. Back up the pair together between updates. If the process stops after committing changes to SQLite but before replacing the archive, the next update includes those committed changes. To recover without adding changes, run `manby update --recover world.pmtiles`. A matching archive is left alone. A deletion that already committed does not need to be sent again.
 - Recovery checks the previous archive's checksum recorded during publication. If another program replaced the archive or the store came from a different build, Manby refuses to overwrite it. Restore a matching backup, or export the last committed features as a standalone archive with `manby build world.pmtiles.manby -o recovered.pmtiles`.

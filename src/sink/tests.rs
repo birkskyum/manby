@@ -212,6 +212,35 @@ fn check_pmtiles(name: &str, tiles: &[Tile], maxzoom: i32, settings: &SinkSettin
 }
 
 #[test]
+fn final_budget_check_discards_the_staged_archive() {
+    // Bypass the command's preflight to simulate a peak during assembly.
+    let path = temp_path("strict.pmtiles");
+    let output = crate::options::Output::Pmtiles(path.to_string_lossy().into_owned());
+    for force in [false, true] {
+        if force {
+            fs::write(&path, b"previous").unwrap();
+        }
+        let sink = super::staged::checked(
+            &output,
+            &SinkSettings {
+                force,
+                ..settings()
+            },
+            1,
+        )
+        .unwrap();
+        let err = sink.finish(&make_metadata(0)).unwrap_err();
+        assert_eq!(err.exit_code, tippecanoe::errors::EXIT_MEMORY);
+        if force {
+            assert_eq!(fs::read(&path).unwrap(), b"previous");
+            fs::remove_file(&path).unwrap();
+        } else {
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
 fn pmtiles_same_as_tippecanoe() {
     check_pmtiles("small", &make_tiles(3000, 14, 1), 14, &settings());
     check_pmtiles("one", &make_tiles(1, 0, 2), 0, &settings());

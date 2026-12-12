@@ -25,3 +25,16 @@ cargo +1.98.1 install manby --features mlt
 ```
 
 `make test-golden-mlt` checks the tiles against the MVT tiles of the same runs.
+
+## Read and overzoom MLT tiles
+
+`manby decode` recognizes the format of PMTiles, MBTiles and tile directories. For individual files, use `.mlt` or `.mlt.gz`. The output extension also selects the format in `manby overzoom`. Both commands read compressed and uncompressed tiles.
+
+```sh
+manby decode places.pmtiles 0 0 0
+manby -z0 --tile-format=mlt -e tiles places.geojson
+manby overzoom -o child.mlt tiles/0/0/0.mlt 0/0/0 1/1/0
+manby decode child.mlt 1 1 0
+```
+
+Use `manby join` to combine or convert archives, `manby stats` for counts and sizes, and `manby serve` for a map preview.

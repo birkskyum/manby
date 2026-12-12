@@ -183,6 +183,10 @@ pub fn check_dir(d: &str, argv: &[String], force: bool, forcetable: bool) {
 }
 
 pub fn enumerate_dirtiles(fname: &str, minzoom: i32, maxzoom: i32) -> Vec<Zxy> {
+    enumerate_with_mlt(fname, minzoom, maxzoom, false)
+}
+
+pub(crate) fn enumerate_with_mlt(fname: &str, minzoom: i32, maxzoom: i32, mlt: bool) -> Vec<Zxy> {
     let mut tiles: Vec<Zxy> = Vec::new();
 
     if let Ok(d1) = fs::read_dir(fname) {
@@ -220,10 +224,13 @@ pub fn enumerate_dirtiles(fname: &str, minzoom: i32, maxzoom: i32) -> Vec<Zxy> {
                         for dp3 in d3.map_while(Result::ok) {
                             let d_name3 = dp3.file_name();
                             let d_name3 = d_name3.as_encoded_bytes();
-                            if pbfname(d_name3) {
+                            let is_mlt = mlt && d_name3.strip_suffix(b".mlt").is_some_and(numeric);
+                            if pbfname(d_name3) || is_mlt {
                                 let ty = atoi_name(d_name3);
                                 let mut tile = Zxy::new(tz, tx, ty);
-                                if d_name3.windows(4).any(|w| w == b".mvt") {
+                                if is_mlt {
+                                    tile.extension = ".mlt".into();
+                                } else if d_name3.windows(4).any(|w| w == b".mvt") {
                                     tile.extension = ".mvt".to_string();
                                 }
 

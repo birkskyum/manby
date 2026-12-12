@@ -28,6 +28,7 @@ use rayon::prelude::*;
 
 /// What every tile of a run shares.
 pub struct Ctx<'a> {
+    pub(crate) cache: Option<&'a crate::update::Build>,
     pub store: &'a FeatureStore,
     pub o: &'a TileOptions,
     /// The position of each layer when the layers are sorted by name.
@@ -90,6 +91,7 @@ impl<'a> Ctx<'a> {
         };
 
         Ctx {
+            cache: None,
             codes,
             key_slots,
             key_accum,
@@ -1659,6 +1661,7 @@ impl<'d, 's> Driver<'d, 's> {
         }
 
         if again {
+            crate::profile::zoom_retry();
             level.pass += 1;
             level.spawn_limits.clear();
             let th = level.th;
@@ -2043,7 +2046,13 @@ fn run_task(ctx: &Ctx<'_>, t: Task, tx: &Sender<Done>) -> crate::Result<Done> {
             tile: false,
         });
     }
-    let mut result = make_tile(ctx, &rt, &t.mp);
+    if t.pass > 0 {
+        crate::profile::tile_retry();
+    }
+    let mut result = match ctx.cache {
+        Some(db) => super::cache::make(db, ctx, &rt, &t.mp, t.pass)?,
+        None => make_tile(ctx, &rt, &t.mp),
+    };
     drop(rt);
     let tile = result.tile.take();
     // what another pass needs to know of the tile waits with it

@@ -350,6 +350,8 @@ pub enum MessageKind {
 /// What a chunk read.
 #[derive(Default)]
 pub struct Chunk {
+    /// Capture projected records for a persistent store before tile-specific processing.
+    pub(crate) preparing: Option<Vec<super::prepared::Projected>>,
     /// `seq` is the feature's rank within the chunk, `layer` an index into
     /// `layers`, and the attributes point into `keys` and `values`.
     pub features: Buf<Feature>,

@@ -11,7 +11,7 @@ use memmap2::Mmap;
 use rusqlite::{Connection, OpenFlags, ffi};
 
 use crate::cstd::{atoi, perror_io, strerror};
-use crate::dirtiles::{dirmeta2tmp, enumerate_dirtiles};
+use crate::dirtiles::{dirmeta2tmp, enumerate_with_mlt};
 use crate::errors::{
     EXIT_ARGS, EXIT_CLOSE, EXIT_IMPOSSIBLE, EXIT_MEMORY, EXIT_MVT, EXIT_OPEN, EXIT_PROTOBUF,
     EXIT_SQLITE,
@@ -103,8 +103,12 @@ fn do_stats(
     state.json_write_newline();
 }
 
+/// Optional MapLibre decoder supplied by the host program.
+pub type MltDecoder = fn(&[u8]) -> Result<MvtTile, String>;
+
 #[allow(clippy::too_many_arguments)]
 fn handle(
+    decoder: Option<MltDecoder>,
     message: &[u8],
     z: i32,
     x: u32,
@@ -118,18 +122,25 @@ fn handle(
     let mut tile = MvtTile::default();
     let mut was_compressed = false;
 
-    match tile.try_decode(message, &mut was_compressed) {
-        Ok(true) => {}
-        Ok(false) => {
-            eprintln!("Couldn't parse tile {}/{}/{}", z, x, y);
-            std::process::exit(EXIT_MVT);
-        }
-        Err(_) => {
-            eprintln!("PBF decoding error in tile {}/{}/{}", z, x, y);
-            std::process::exit(EXIT_PROTOBUF);
+    if let Some(decode) = decoder {
+        was_compressed = crate::mvt::is_compressed(message);
+        tile = decode(message).unwrap_or_else(|e| {
+            eprintln!("MLT decoding error in tile {z}/{x}/{y}: {e}");
+            std::process::exit(EXIT_MVT)
+        });
+    } else {
+        match tile.try_decode(message, &mut was_compressed) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("Couldn't parse tile {}/{}/{}", z, x, y);
+                std::process::exit(EXIT_MVT);
+            }
+            Err(_) => {
+                eprintln!("PBF decoding error in tile {}/{}/{}", z, x, y);
+                std::process::exit(EXIT_PROTOBUF);
+            }
         }
     }
-
     if stats {
         do_stats(&tile, message.len(), was_compressed, z, x, y, state);
         return;
@@ -277,6 +288,7 @@ fn handle(
 
 #[allow(clippy::too_many_arguments)]
 fn decode(
+    mlt: Option<MltDecoder>,
     fname: &str,
     mut z: i32,
     mut x: u32,
@@ -316,6 +328,9 @@ fn decode(
                                 std::process::exit(EXIT_MEMORY);
                             } else {
                                 handle(
+                                    mlt.filter(|_| {
+                                        fname.ends_with(".mlt") || fname.ends_with(".mlt.gz")
+                                    }),
                                     &map,
                                     z,
                                     x,
@@ -329,7 +344,13 @@ fn decode(
                                 return;
                             }
                         } else {
-                            eprintln!("Must specify zoom/x/y to decode a single pbf file");
+                            if mlt.is_some()
+                                && (fname.ends_with(".mlt") || fname.ends_with(".mlt.gz"))
+                            {
+                                eprintln!("Must specify zoom/x/y to decode a single MLT file");
+                            } else {
+                                eprintln!("Must specify zoom/x/y to decode a single pbf file");
+                            }
                             std::process::exit(EXIT_ARGS);
                         }
                     }
@@ -352,7 +373,7 @@ fn decode(
         isdir = true;
 
         db = dirmeta2tmp(fname);
-        tiles = enumerate_dirtiles(fname, minzoom, maxzoom);
+        tiles = enumerate_with_mlt(fname, minzoom, maxzoom, mlt.is_some());
     } else if pmtiles_has_suffix(fname) {
         let map = match File::open(fname) {
             Ok(pmtiles_fd) => {
@@ -388,6 +409,16 @@ fn decode(
         }
     }
 
+    let decoder = mlt.filter(|_| {
+        pmtiles_map.as_ref().is_some_and(|m| m.get(99) == Some(&6))
+            || db
+                .query_row(
+                    "SELECT value FROM metadata WHERE name='format'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .is_ok_and(|s| s == "mlt")
+    });
     if z < 0 {
         let mut within = 0;
 
@@ -486,6 +517,7 @@ fn decode(
                 drop(f);
 
                 handle(
+                    mlt.filter(|_| tile.extension == ".mlt"),
                     &s,
                     tile.z as i32,
                     tile.x as u32,
@@ -517,6 +549,7 @@ fn decode(
 
                 let s = &map[entry.offset as usize..entry.offset as usize + entry.length as usize];
                 handle(
+                    decoder,
                     s,
                     entry.z as i32,
                     entry.x,
@@ -577,6 +610,7 @@ fn decode(
                 };
 
                 handle(
+                    decoder,
                     s,
                     tz,
                     tx as u32,
@@ -605,7 +639,31 @@ fn decode(
     } else {
         let mut handled = 0;
         while z >= 0 && handled == 0 {
-            if is_pmtiles {
+            if isdir && mlt.is_some() {
+                if let Some(t) = tiles
+                    .iter()
+                    .find(|t| t.z == z as i64 && t.x == x as i64 && t.y == y as i64)
+                {
+                    let path = std::path::Path::new(fname).join(t.path());
+                    let data = std::fs::read(&path).unwrap_or_else(|e| {
+                        eprintln!("{}: {e}", path.display());
+                        std::process::exit(EXIT_OPEN)
+                    });
+                    handle(
+                        mlt.filter(|_| t.extension == ".mlt"),
+                        &data,
+                        z,
+                        x,
+                        y,
+                        to_decode,
+                        pipeline,
+                        stats,
+                        &mut state,
+                        coordinate_mode,
+                    );
+                    handled = 1;
+                }
+            } else if is_pmtiles {
                 let map = pmtiles_map.as_ref().unwrap();
                 let (tile_offset, tile_length) = pmtiles_get_tile(map, z, x as i32, y as i32);
                 if tile_length > 0 {
@@ -617,6 +675,7 @@ fn decode(
                     }
                     let s = &map[tile_offset as usize..tile_offset as usize + tile_length as usize];
                     handle(
+                        decoder,
                         s,
                         z,
                         x,
@@ -667,6 +726,7 @@ fn decode(
                     }
 
                     handle(
+                        decoder,
                         s,
                         z,
                         x,
@@ -728,16 +788,25 @@ static LONG_OPTIONS: [LongOption; 15] = [
     opt("force", NO_ARGUMENT, None, b'f'),
 ];
 
-fn usage(argv: &[String]) -> ! {
+fn usage(argv: &[String], mlt: Option<MltDecoder>) -> ! {
     let forms = ["[options] tileset", "[options] tileset zoom x y"];
 
     print_usage(&mut std::io::stderr(), &argv[0], &forms, &LONG_OPTIONS, &[]);
     eprintln!("\nThe tileset can be an .mbtiles or .pmtiles file or a directory of tiles,");
-    eprintln!("or, if zoom/x/y is specified, a single .pbf tile.");
+    if mlt.is_some() {
+        eprintln!("or, if zoom/x/y is specified, a single .pbf or .mlt tile.");
+    } else {
+        eprintln!("or, if zoom/x/y is specified, a single .pbf tile.");
+    }
     std::process::exit(EXIT_ARGS);
 }
 
 pub fn main() {
+    main_with_mlt(None);
+}
+
+/// Run the decoder, optionally recognizing MLT archives and tile files.
+pub fn main_with_mlt(mlt: Option<MltDecoder>) {
     PROGRESS_TIME_ENABLED.store(false, Ordering::Relaxed);
     restore_sigpipe();
 
@@ -794,13 +863,14 @@ pub fn main() {
                 INCLUDE_ATTR.write().unwrap().insert(optarg);
             }
 
-            _ => usage(&argv),
+            _ => usage(&argv, mlt),
         }
     }
 
     let optind = g.optind;
     if argc == optind + 4 {
         decode(
+            mlt,
             &argv[optind],
             atoi(&argv[optind + 1]),
             atoi(&argv[optind + 2]) as u32,
@@ -813,6 +883,7 @@ pub fn main() {
         );
     } else if argc == optind + 1 {
         decode(
+            mlt,
             &argv[optind],
             -1,
             -1i32 as u32,
@@ -824,7 +895,7 @@ pub fn main() {
             coordinate_mode,
         );
     } else {
-        usage(&argv);
+        usage(&argv, mlt);
     }
 }
 

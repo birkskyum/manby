@@ -3,11 +3,17 @@ title: Differences from tippecanoe
 description: What is not the same as tippecanoe and tile-join, and why.
 ---
 
-manby makes tippecanoe's tiles, and `manby join` makes tile-join's. A few things around the tiles differ.
+manby makes tippecanoe's tiles, and `manby join` makes tile-join's. This page covers differences in the archives and cases where tippecanoe itself can produce different tiles.
 
 ## Archive bytes
 
 The tiles decode to exactly tippecanoe's, but the archives are not tippecanoe's byte for byte, and a little smaller. zlib's exact output decides which features a tile keeps only when the tile could be near the size limit, and every other tile is compressed with libdeflate, which is faster and compresses better. `--compression=zlib` compresses every tile with zlib, as tippecanoe does, for the same archive bytes.
+
+## Generated IDs on parallel streams
+
+With `-P` (`--read-parallel`) and `--generate-ids`, tippecanoe bases IDs on the byte offsets of the pieces it reads in parallel. On large gzip files and standard input, it can start a new piece while reading only if the previous parser has finished or the input buffer reaches its limit. The timing can change the IDs between two runs of the same command.
+
+manby uses the first eligible boundary each time. For matching generated IDs across both programs, omit `-P` on streams, or use the same uncompressed file and the same `TIPPECANOE_MAX_THREADS` setting. For IDs that survive input edits, supply feature IDs in the source or use `--use-attribute-for-id` with a stable numeric attribute.
 
 ## tippecanoe's arm64 builds
 

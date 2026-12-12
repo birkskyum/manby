@@ -247,6 +247,7 @@ unsafe fn write_raw_at(
             ));
         }
         let written = n as usize;
+        crate::profile::temporary(written);
         // SAFETY: `written <= chunk <= len`.
         ptr = unsafe { ptr.add(written) };
         off += written as u64;

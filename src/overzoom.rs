@@ -108,6 +108,9 @@ fn usage(argv0: &str, before: &str) -> Error {
     out.extend_from_slice(
         b"In the second form, each source tile is named by a file name and a z/x/y pair.",
     );
+    if cfg!(feature = "mlt") {
+        out.extend_from_slice(b"\nUse .mlt or .mlt.gz for MapLibre Tiles input or output.");
+    }
     Error::new(EXIT_FAILURE, String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -300,22 +303,27 @@ pub fn run(o: &OverzoomOptions) -> Result<()> {
             .map_err(|e| Error::new(EXIT_FAILURE, format!("{}: {}", name, os_message(&e))))?;
         let mut tile = MvtTile::default();
         let mut was_compressed = false;
-        match tile.try_decode(&data, &mut was_compressed) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(Error::new(
-                    EXIT_MVT,
-                    format!("Couldn't parse tile {}/{}/{}", z, *x as u32, *y as u32),
-                ));
-            }
-            Err(_) => {
-                return Err(Error::new(
-                    EXIT_PROTOBUF,
-                    format!(
-                        "PBF decoding error in tile {}/{}/{}",
-                        z, *x as u32, *y as u32
-                    ),
-                ));
+        if name.ends_with(".mlt") || name.ends_with(".mlt.gz") {
+            tile = crate::mlt::as_tile(&data)
+                .map_err(|e| Error::new(EXIT_MVT, format!("{name}: {e}")))?;
+        } else {
+            match tile.try_decode(&data, &mut was_compressed) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(Error::new(
+                        EXIT_MVT,
+                        format!("Couldn't parse tile {}/{}/{}", z, *x as u32, *y as u32),
+                    ));
+                }
+                Err(_) => {
+                    return Err(Error::new(
+                        EXIT_PROTOBUF,
+                        format!(
+                            "PBF decoding error in tile {}/{}/{}",
+                            z, *x as u32, *y as u32
+                        ),
+                    ));
+                }
             }
         }
         tiles.push(SourceTile {
@@ -326,11 +334,28 @@ pub fn run(o: &OverzoomOptions) -> Result<()> {
         });
     }
 
-    let out = overzoom(&tiles, o, filter.as_ref());
+    let out = if o.output.ends_with(".mlt") || o.output.ends_with(".mlt.gz") {
+        let mut raw = o.clone();
+        raw.do_compress = false;
+        let pbf = overzoom(&tiles, &raw, filter.as_ref());
+        let settings = crate::mlt::MltSettings {
+            gzipped: o.do_compress,
+            ..Default::default()
+        };
+        let encoded =
+            crate::mlt::encode_tile(&pbf, &settings).map_err(|e| Error::new(EXIT_MVT, e))?;
+        if o.do_compress && !encoded.is_empty() {
+            crate::compress::gzip(&encoded, true)
+        } else {
+            encoded
+        }
+    } else {
+        overzoom(&tiles, o, filter.as_ref())
+    };
     let mut f = std::fs::File::create(&o.output)
         .map_err(|e| Error::new(EXIT_FAILURE, format!("{}: {}", o.output, os_message(&e))))?;
-    // as tippecanoe-overzoom, which does not check the write
-    let _ = std::io::Write::write_all(&mut f, &out);
+    std::io::Write::write_all(&mut f, &out)
+        .map_err(|e| Error::new(EXIT_FAILURE, format!("{}: {e}", o.output)))?;
     Ok(())
 }
 

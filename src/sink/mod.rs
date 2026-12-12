@@ -35,6 +35,7 @@
 pub mod dir;
 pub mod mbtiles;
 pub mod pmtiles;
+pub(crate) mod staged;
 
 use std::path::PathBuf;
 
@@ -48,6 +49,11 @@ pub trait TileSink: Send + Sync {
     /// `data` is the tile as it should be stored (compressed unless tile
     /// compression is off).
     fn write_tile(&self, z: u8, x: u32, y: u32, data: &[u8]) -> crate::Result<()>;
+
+    /// An incomplete build must not replace a previously published archive.
+    fn replacing(&self) -> bool {
+        false
+    }
 
     /// Removes the tiles of zoom `z` already written, for tippecanoe's retries
     /// that redo a whole zoom level with a lower maximum zoom.
@@ -77,7 +83,7 @@ pub trait TileSink: Send + Sync {
 /// How to prepare and write the output.
 #[derive(Clone, Debug)]
 pub struct SinkSettings {
-    /// `-f`: delete the existing tileset first.
+    /// `-f`: replace the existing tileset.
     pub force: bool,
     /// `-F`: add to an existing MBTiles database or directory.
     pub allow_existing: bool,
@@ -143,6 +149,12 @@ pub fn physical_memory() -> usize {
 
 /// Prepares `output` and returns the sink that writes it.
 pub fn open(output: &Output, settings: &SinkSettings) -> crate::Result<Box<dyn TileSink>> {
+    if settings.force
+        && let Output::Pmtiles(path) | Output::Mbtiles(path) = output
+        && std::fs::symlink_metadata(path).is_ok()
+    {
+        return staged::replace(path, output, settings);
+    }
     match output {
         Output::Pmtiles(path) => Ok(Box::new(pmtiles::PmtilesSink::create(path, settings)?)),
         Output::Mbtiles(path) => Ok(Box::new(mbtiles::MbtilesSink::create(path, settings)?)),

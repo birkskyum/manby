@@ -49,6 +49,7 @@ export default defineConfig({
 					label: 'Tiling',
 					items: [
 						{ label: 'Inputs larger than memory', slug: 'guides/memory' },
+						{ label: 'Incremental builds', slug: 'guides/updates' },
 						{ label: 'Builds split across machines', slug: 'guides/shards' },
 						{ label: 'Fitting each tile on its own', slug: 'guides/per-tile' },
 						{ label: 'H3 hexagons and categories', slug: 'guides/h3' },

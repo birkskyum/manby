@@ -62,6 +62,8 @@ manby::tile(sf::st_read("places.gpkg"), "places.pmtiles", maximum_zoom = "g", dr
 - **Per-tile fitting (`--as-needed-per-tile`).** Fits each tile's size limit on its own without remaking zoom levels, keeping more detail in sparse tiles and running faster on dense data (0.75 s on the census tracts, 1.46 s on 4 million points on a Mac) at the cost of non-tippecanoe tiles and higher peak memory ([guide](https://birkskyum.github.io/manby/guides/per-tile/)).
 - **H3 hexagons (`--h3`).** Bins points into H3 hexagons below a base zoom with counts, accumulated attributes, medians and categories ([guide](https://birkskyum.github.io/manby/guides/h3/)).
 - **Supercluster (`--supercluster`).** Clusters points with MapLibre's Supercluster algorithm, including `cluster_expansion_zoom` ([guide](https://birkskyum.github.io/manby/guides/supercluster/)).
+- **Incremental builds (experimental).** `--updatable` keeps projected features and tile passes for `manby update`. `manby prepare` and `manby build` let shards share the same projected GeoJSONL input ([guide](https://birkskyum.github.io/manby/guides/updates/)).
+- **Build diagnostics.** `-q --profile` writes a JSON report on stderr with phase timings, memory use, temporary writes, page faults and retries.
 - **Sharded builds (`--shard` and `manby merge`).** Splits a tileset across machines and merges the parts byte for byte ([guide](https://birkskyum.github.io/manby/guides/shards/)).
 - **Inspect and preview (`manby serve`, `manby stats`).** Serves PMTiles, MBTiles or tile directories on a local MapLibre map, and reports tile sizes and feature counts from the CLI, Python or R ([guide](https://birkskyum.github.io/manby/guides/serve/)).
 
@@ -70,6 +72,8 @@ manby -zg --drop-densest-as-needed --tile-format=mlt -o places.pmtiles places.ge
 manby -z14 --h3 --accumulate-attribute=capacity:sum -o plants.pmtiles plants.parquet
 manby serve places.pmtiles --open
 ```
+
+GeoJSON from pipes, standard input and gzip is read in bounded windows. Large windows can spill to the temporary directory. When replacing an existing PMTiles or MBTiles archive with `-f`, Manby finishes a sibling file before renaming it into place. Directory output and `-F` updates still write in place.
 
 ## Benchmarks
 

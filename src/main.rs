@@ -35,7 +35,7 @@ pub static MALLOC_CONF: MallocConf =
 /// overzoom, which is manby's: the subcommand, the program's name, and its
 /// `main`.
 const TOOLS: [(&str, &str, fn()); 4] = [
-    ("decode", "tippecanoe-decode", tippecanoe::decode::main),
+    ("decode", "tippecanoe-decode", decode),
     (
         "enumerate",
         "tippecanoe-enumerate",
@@ -48,6 +48,10 @@ const TOOLS: [(&str, &str, fn()); 4] = [
         tippecanoe::jsontool::main,
     ),
 ];
+
+fn decode() {
+    tippecanoe::decode::main_with_mlt(Some(manby::mlt::as_tile));
+}
 
 fn main() {
     let argv: Vec<String> = std::env::args_os()

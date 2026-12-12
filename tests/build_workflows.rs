@@ -247,6 +247,57 @@ fn update_moves_deletes_and_rolls_back() {
 }
 
 #[test]
+fn recovers_only_the_recorded_previous_archive() {
+    let w = Work::new();
+    for ext in ["pmtiles", "mbtiles"] {
+        let name = format!("recover.{ext}");
+        let store = w.0.join(format!("{name}.manby"));
+        w.ok(&format!("-q --updatable -l in -z4 -o {name} in.geojsonl"));
+        let old = w.read(&name);
+        // Simulate a 0.2.18 store, before the pending table existed.
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch("DROP TABLE pending; UPDATE meta SET version='manby-store-1/0.2.18'")
+            .unwrap();
+        let prior: Vec<u8> = db
+            .query_row("SELECT digest FROM meta", [], |row| row.get(0))
+            .unwrap();
+        drop(db);
+        w.run(
+            &format!("update {name} -"),
+            point(2, 4, 32).as_bytes(),
+            true,
+        );
+        let expected = w.tiles(&name);
+        let interrupt = || {
+            // Crash after SQLite committed, before the new archive was renamed.
+            let db = rusqlite::Connection::open(&store).unwrap();
+            db.execute("INSERT INTO pending VALUES (?)", [&prior])
+                .unwrap();
+            w.write(&name, &old);
+        };
+        interrupt();
+        w.write(&name, b"unrelated archive");
+        w.run(&format!("update --recover {name}"), &[], false);
+        assert_eq!(w.read(&name), b"unrelated archive");
+        w.write(&name, &old);
+        w.ok(&format!("update --recover {name}"));
+        assert_eq!(w.tiles(&name), expected);
+        w.write(&name, &old);
+        w.run(&format!("update --recover {name}"), &[], false);
+        interrupt();
+        w.run(
+            &format!("update {name} -"),
+            point(3, 80, 45).as_bytes(),
+            true,
+        );
+        let fresh = format!("full.{ext}");
+        let all = point(1, 30, 30) + &point(2, 4, 32) + &point(3, 80, 45);
+        w.run(&format!("-q -z4 -l in -o {fresh}"), all.as_bytes(), true);
+        assert_eq!(w.tiles(&name), w.tiles(&fresh));
+    }
+}
+
+#[test]
 fn updated_zoom_thresholds_match_a_full_build() {
     let w = Work::new();
     let mut base = String::new();

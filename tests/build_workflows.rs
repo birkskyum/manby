@@ -247,14 +247,16 @@ fn prepare_geoparquet_projects_without_an_id_column() {
 #[test]
 fn prepared_reads_preserve_order_across_worker_counts() {
     let w = Work::new();
+    // Cross the 4 MiB batch boundary even with a small feature count.
+    let note = format!(r#""note":"{}","n":"#, "x".repeat(640));
     let features: String = (0..7000)
-        .map(|i| point(i, (i % 280) as i32 - 140, 32))
+        .map(|i| point(i, (i % 280) as i32 - 140, 32).replace("\"n\":", &note))
         .collect();
     w.write("many.geojsonl", features);
     w.ok("prepare -q -r1 -z3 -o many.manby many.geojsonl");
-    for threads in [1, 4] {
+    for (threads, budget) in [(1, "16M"), (4, "128M")] {
         w.ok(&format!(
-            "build -q --threads={threads} --memory-budget=16M many.manby -o {threads}.pmtiles"
+            "build -q --threads={threads} --memory-budget={budget} many.manby -o {threads}.pmtiles"
         ));
     }
     w.ok("-q -r1 -z3 -o fresh.pmtiles many.geojsonl");

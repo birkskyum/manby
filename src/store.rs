@@ -800,7 +800,7 @@ impl FeatureStore {
         let run_bytes = if budget == u64::MAX {
             256 << 20
         } else {
-            (budget / 4).clamp(32 << 20, 256 << 20)
+            (budget / 4).clamp(8 << 20, 256 << 20)
         };
         let run_len = (run_bytes as usize / row_size).max(1);
 
@@ -1022,7 +1022,7 @@ impl FeatureStore {
     /// source offset keeps reads local without writing a second, globally
     /// sorted index or scanning every entry once per destination range.
     pub fn lay_out_in_order(&mut self, bucket_bytes: u64) {
-        let budget = bucket_bytes.clamp(32 << 20, 256 << 20);
+        let budget = bucket_bytes.clamp(8 << 20, 256 << 20);
         let source = self.geometry.read();
         let pooled = !self.pool_offsets.is_empty();
         let mut geometry = Geometry::default();
@@ -1144,7 +1144,7 @@ impl FeatureStore {
         if nv == 0 {
             return;
         }
-        let stage_budget = bucket_bytes.clamp(32 << 20, 256 << 20);
+        let stage_budget = bucket_bytes.clamp(8 << 20, 256 << 20);
         let mut new_id: Buf<u32> = if (nv * std::mem::size_of::<u32>()) as u64 <= stage_budget {
             crate::buf::on_heap(|| {
                 let mut b = Buf::with_capacity(nv);
@@ -1374,7 +1374,7 @@ where
     let run_bytes = if budget == u64::MAX {
         256 << 20
     } else {
-        (budget / 4).clamp(32 << 20, 256 << 20)
+        (budget / 4).clamp(8 << 20, 256 << 20)
     };
     let run_len = (run_bytes as usize / elem_size).max(1);
     if n <= run_len {

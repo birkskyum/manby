@@ -46,7 +46,7 @@ With zoom-wide dropping such as `--drop-densest-as-needed`, a change can affect 
 
 The writer assembles a new archive, so the work still includes reading the store and writing the output. When the tiles are inexpensive to encode, a full build can be faster. Allow space for the store, cached tiles, SQLite journal and a second archive. Use `-q --profile` to see `branches_reused`, `tile_passes_reused` and `tile_passes_rebuilt`. Reused passes include the passes in skipped branches.
 
-When reading the store, Manby targets one sixteenth of `--memory-budget` for encoded records at a time, between 256 KiB and 64 MiB. A batch always includes its last complete feature. Large geometries, decoded features and active tiles can bring peak memory above the [memory target](../memory/). Leave headroom when setting a container limit.
+When reading the store, Manby targets one sixteenth of `--memory-budget` for encoded records at a time, between 256 KiB and 64 MiB. At smaller budgets it decodes fewer batches in parallel so the column buffers are large enough to spill to disk. A batch always includes its last complete feature. Large geometries, decoded features and active tiles can bring peak memory above the [memory target](../memory/). Leave headroom when setting a container limit.
 
 ## Reuse input across machines
 

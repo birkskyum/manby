@@ -43,11 +43,11 @@ const TRIM_CHUNK: usize = 32 << 20;
 const PAGER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
 /// Pause after a full trim sweep that could not bring memory under budget,
 /// so workers do not serialize on useless trims when untrimmable heap dominates.
-const COOLDOWN_MS: u64 = 50;
-const COOLDOWN_STUCK_MS: u64 = 100;
+const COOLDOWN_US: u64 = 50_000;
+const COOLDOWN_STUCK_US: u64 = 100_000;
 /// Shorter backoff when file-backed pages are still heavily resident and
 /// workers are actively refaulting them past budget.
-const COOLDOWN_ACTIVE_MS: u64 = 10;
+const COOLDOWN_ACTIVE_US: u64 = 10_000;
 
 struct Pager {
     budget: AtomicU64,
@@ -56,16 +56,33 @@ struct Pager {
     /// Heap bytes held by vectors of at least `FILE_MIN` bytes.
     heap: AtomicU64,
     trims: AtomicU64,
-    /// Monotonic milliseconds since `EPOCH` before which `relieve` backs off.
-    cooldown_until_ms: AtomicU64,
+    /// Coalesce memory samples from workers, independently of trim backoff.
+    sample_after_us: AtomicU64,
     state: Mutex<PagerState>,
     started: Once,
 }
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
-fn now_ms() -> u64 {
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+fn now_us() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// A sweep can be expensive when most of the working set is on the heap.
+/// Pause repeated sweeps only while memory stays near the same level. New
+/// faults can bring hundreds of MiB back into RAM during a single backoff.
+#[derive(Clone, Copy)]
+struct TrimBackoff {
+    until_us: u64,
+    bytes: u64,
+}
+
+impl TrimBackoff {
+    fn active(self, now: u64, bytes: u64, budget: u64) -> bool {
+        now < self.until_us
+            && bytes.abs_diff(self.bytes) < (budget / 32).min(16 << 20)
+            && (bytes < budget) == (self.bytes < budget)
+    }
 }
 
 struct PagerState {
@@ -80,6 +97,7 @@ struct PagerState {
     cursor: usize,
     cursor_off: usize,
     mapped: u64,
+    backoff: Option<TrimBackoff>,
 }
 
 static PAGER: Pager = Pager {
@@ -87,7 +105,7 @@ static PAGER: Pager = Pager {
     mapping: AtomicBool::new(false),
     heap: AtomicU64::new(0),
     trims: AtomicU64::new(0),
-    cooldown_until_ms: AtomicU64::new(0),
+    sample_after_us: AtomicU64::new(0),
     state: Mutex::new(PagerState {
         dir: None,
         file: None,
@@ -97,6 +115,7 @@ static PAGER: Pager = Pager {
         cursor: 0,
         cursor_off: 0,
         mapped: 0,
+        backoff: None,
     }),
     started: Once::new(),
 };
@@ -104,9 +123,11 @@ static PAGER: Pager = Pager {
 /// Sets the memory budget in bytes, and the directory for the file that
 /// holds what does not fit. Without a budget nothing goes to a file.
 pub fn set_budget(budget: u64, dir: &Path) {
-    PAGER.state.lock().unwrap().dir = Some(dir.to_path_buf());
+    let mut state = PAGER.state.lock().unwrap();
+    state.dir = Some(dir.to_path_buf());
+    state.backoff = None;
     PAGER.budget.store(budget, Relaxed);
-    PAGER.cooldown_until_ms.store(0, Relaxed);
+    PAGER.sample_after_us.store(0, Relaxed);
 }
 
 /// The active memory budget in bytes (`u64::MAX` when unbounded).
@@ -434,68 +455,83 @@ fn pager() {
     }
 }
 
+/// Long scans over mapped features can outrun the background pager.
+/// Check at the same cadence as the tile reader, keeping the hot loop cheap.
+#[inline]
+pub(crate) fn scan_checkpoint(scanned: usize) {
+    if scanned.is_multiple_of(4096) {
+        relieve();
+    }
+}
+
 /// Takes pages of the file storage out of memory if resident memory is
-/// near the budget, until it is down to half. The pager does this every
-/// few milliseconds; code that writes much at once calls it as it goes, so
-/// as not to outrun the pager, and waits for it when over the budget.
+/// near the budget, until it is down to half. Start at three quarters so
+/// workers have room to make progress while the pager releases pages.
+/// At seven eighths workers wait for an ongoing sweep to finish.
 pub fn relieve() {
     if !PAGER.mapping.load(Relaxed) {
         return;
     }
-    let now = now_ms();
-    if now < PAGER.cooldown_until_ms.load(Relaxed) {
+    let now = now_us();
+    if now < PAGER.sample_after_us.load(Relaxed) {
         return;
     }
     let budget = PAGER.budget.load(Relaxed);
     let Some(m) = crate::mem::memory_use() else {
         return;
     };
-    if m.total <= budget / 8 * 7 {
-        PAGER.cooldown_until_ms.store(now + 2, Relaxed);
-        return;
-    }
+    // A parallel scan can fault in tens of MiB between the pager's ticks.
+    // With less headroom, let worker checkpoints sample more frequently.
+    let sample_us = (budget / (512 << 10)).clamp(125, 2_000);
+    let trigger = budget / 4 * 3;
     let trimmable_floor = (budget / 16).min(16 << 20);
-    if m.trimmable.is_some_and(|f| f <= trimmable_floor) {
-        PAGER.cooldown_until_ms.store(now + COOLDOWN_MS, Relaxed);
+    let needs_trim = |m: crate::mem::MemoryUse| {
+        m.total > trigger && m.trimmable.is_none_or(|f| f > trimmable_floor)
+    };
+    if !needs_trim(m) {
+        PAGER.sample_after_us.store(now + sample_us, Relaxed);
         return;
     }
-    let state = if m.total > budget {
+    let state = if m.total > budget / 8 * 7 {
         Some(PAGER.state.lock().unwrap())
     } else {
         PAGER.state.try_lock().ok()
     };
     if let Some(mut s) = state {
-        let now = now_ms();
-        if now < PAGER.cooldown_until_ms.load(Relaxed) {
+        let now = now_us();
+        if now < PAGER.sample_after_us.load(Relaxed) {
             return;
         }
         let Some(before) = crate::mem::memory_use() else {
             return;
         };
-        if before.total <= budget / 8 * 7 {
+        if !needs_trim(before)
+            || s.backoff
+                .is_some_and(|b| b.active(now, before.total, budget))
+        {
+            PAGER
+                .sample_after_us
+                .store(now + sample_us.min(1_000), Relaxed);
             return;
         }
-        if before.trimmable.is_some_and(|f| f <= trimmable_floor) {
-            PAGER.cooldown_until_ms.store(now + COOLDOWN_MS, Relaxed);
-            return;
-        }
-        let reached_target = trim_locked(&mut s, budget / 8 * 5, trimmable_floor);
+        s.backoff = None;
+        let reached_target = trim_locked(&mut s, budget / 2, trimmable_floor);
         if !reached_target
             && let Some(after) = crate::mem::memory_use()
-            && after.total > budget / 8 * 7
+            && needs_trim(after)
         {
             let freed = before.total.saturating_sub(after.total);
-            let heap_dominated = after.trimmable.is_some_and(|f| f <= trimmable_floor);
-            let pause = if heap_dominated {
-                COOLDOWN_STUCK_MS
-            } else if after.trimmable.is_some_and(|f| f > budget / 4) {
-                COOLDOWN_ACTIVE_MS
+            let pause = if after.trimmable.is_some_and(|f| f > budget / 4) {
+                COOLDOWN_ACTIVE_US
             } else if freed < (4 << 20) {
-                COOLDOWN_STUCK_MS
+                COOLDOWN_STUCK_US
             } else {
-                COOLDOWN_MS
+                COOLDOWN_US
             };
-            PAGER.cooldown_until_ms.store(now_ms() + pause, Relaxed);
+            s.backoff = Some(TrimBackoff {
+                until_us: now_us() + pause,
+                bytes: before.total.min(after.total),
+            });
         }
     }
 }
@@ -1217,6 +1253,26 @@ impl<T> Drop for FileBufWriter<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_backoff_only_applies_to_a_stable_working_set() {
+        const MIB: u64 = 1 << 20;
+        let pause = TrimBackoff {
+            bytes: 900 * MIB,
+            until_us: 100,
+        };
+        assert!(pause.active(99, 904 * MIB, 1024 * MIB));
+        assert!(!pause.active(100, 900 * MIB, 1024 * MIB));
+        // A new phase can fault in large regions while a sweep is paused.
+        assert!(!pause.active(1, 920 * MIB, 1024 * MIB));
+        assert!(!pause.active(1, 800 * MIB, 1024 * MIB));
+        let small = TrimBackoff {
+            bytes: 126 * MIB,
+            until_us: 100,
+        };
+        assert!(small.active(1, 127 * MIB, 128 * MIB));
+        assert!(!small.active(1, 128 * MIB, 128 * MIB));
+    }
 
     #[test]
     fn grows_and_moves_between_heap_and_file() {

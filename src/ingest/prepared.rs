@@ -170,7 +170,9 @@ pub(crate) fn read(o: &Options, b: &Build) -> crate::Result<FeatureStore> {
         .map_err(invalid)?;
     let mut records = stmt.query([]).map_err(invalid)?;
     let window_bytes = (o.memory_budget() / 16).clamp(1 << 18, 64 << 20) as usize;
-    let batch_bytes = (window_bytes / 8).max(1 << 18);
+    // Tiny batches leave many per-column buffers below the spill threshold.
+    // Keep batches large enough to spill and reduce concurrency instead.
+    let batch_bytes = (window_bytes / 8).max(4 << 20).min(window_bytes);
     loop {
         let mut batches = Vec::new();
         let mut bytes = 0;

@@ -213,11 +213,10 @@ fn direct_root_chain(ctx: &Ctx<'_>, root: TileInput) -> Vec<TileInput> {
     if bb[0] <= z0_buf || bb[2] >= world - z0_buf || bb[1] <= 0 || bb[3] >= world {
         return chain;
     }
-    if !store
-        .features
-        .iter()
-        .all(|f| f.tippecanoe_maxzoom == -1 && f.geom_len > 0)
-    {
+    if !store.features.iter().enumerate().all(|(i, f)| {
+        crate::buf::scan_checkpoint(i + 1);
+        f.tippecanoe_maxzoom == -1 && f.geom_len > 0
+    }) {
         return chain;
     }
 

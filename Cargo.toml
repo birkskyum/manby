@@ -62,7 +62,7 @@ arrow-select = "60.1"
 # for Windows, where mimalloc takes its place, or for WebAssembly, which keeps
 # Rust's own allocator
 [target.'cfg(not(any(windows, target_family = "wasm")))'.dependencies]
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }

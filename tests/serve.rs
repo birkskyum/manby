@@ -221,3 +221,50 @@ fn stops() {
     assert!(closed, "{} still open", addr);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(feature = "mlt")]
+#[test]
+fn serves_maplibre_tiles() {
+    let dir = std::env::temp_dir().join(format!("manby-serve-mlt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("points.pmtiles");
+    let source = dir.join("points.geojson");
+    std::fs::write(&source, r#"{"type":"Point","coordinates":[12,34]}"#).unwrap();
+    // Run the producer out of process to avoid sharing tiling globals with
+    // the other server tests.
+    assert!(
+        std::process::Command::new(env!("CARGO_BIN_EXE_manby"))
+            .args(["-q", "-z0", "--tile-format=mlt", "-o"])
+            .arg(&dest)
+            .arg(source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let server = Server::bind(&ServeOptions {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        open: false,
+        tilesets: vec![dest.to_string_lossy().into_owned()],
+    })
+    .unwrap();
+    let base = server.url.clone();
+    let running = server.spawn();
+    let info = request(&base, "GET", "/points.json", "");
+    let meta: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
+    assert_eq!(meta["encoding"], "mlt");
+    let tile = request(&base, "GET", "/points/0/0/0.mlt", "");
+    assert_eq!(tile.status, 200);
+    assert_eq!(
+        tile.header("Content-Type"),
+        Some("application/vnd.maplibre-vector-tile")
+    );
+    assert_eq!(
+        manby::mlt::as_tile(&tile.data()).unwrap().layers[0]
+            .features
+            .len(),
+        1
+    );
+    running.stop();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -537,6 +537,7 @@ impl Spool {
         self.file()?
             .write_all_at(disk_bytes, file_off)
             .map_err(|e| Error::new(EXIT_WRITE, format!("{}: {}", self.dir.display(), e)))?;
+        crate::profile::temporary(disk_bytes.len());
         self.written.write().unwrap().insert(
             start,
             Written {

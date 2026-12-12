@@ -693,6 +693,52 @@ pub fn encode_tile(mvt: &[u8], settings: &MltSettings) -> Result<Vec<u8>, String
 /// The error for `--tile-format=mlt` in a manby built without the feature.
 pub const NOT_BUILT: &str = "this manby was built without MLT support; build it with `cargo +1.98.1 build --release --features mlt`";
 
+/// Decode a standalone MLT payload into the geometry representation used by
+/// tippecanoe's GeoJSON writer and overzoom code. Preserve integer width.
+pub fn as_tile(data: &[u8]) -> Result<tippecanoe::mvt::MvtTile, String> {
+    use crate::join::tile::{Decoded, for_each_point};
+    use tippecanoe::mvt::{MvtFeature, MvtGeometry, MvtLayer, MvtTile, decompress, is_compressed};
+    let mut raw = Vec::new();
+    let data = if is_compressed(data) {
+        if decompress(data, &mut raw) == 0 {
+            return Err("invalid compressed MLT".into());
+        }
+        &raw[..]
+    } else {
+        data
+    };
+    let t = Decoded::decode_mlt(data)?;
+    let mut result = MvtTile::default();
+    for l in t.layers {
+        let mut layer = MvtLayer {
+            name: l.name.into_owned(),
+            version: l.version,
+            extent: l.extent,
+            keys: l.keys.into_iter().map(|k| k.into_owned()).collect(),
+            values: l.values.iter().map(|v| v.to_mvt()).collect(),
+            features: Vec::with_capacity(l.features.len()),
+            key_dedup: Vec::new(),
+            value_dedup: Vec::new(),
+        };
+        for f in l.features {
+            let mut geometry = Vec::new();
+            for_each_point(&t.geoms[f.geom.start as usize..f.geom.end as usize], |p| {
+                geometry.push(MvtGeometry::new(p.op, p.x, p.y))
+            });
+            layer.features.push(MvtFeature {
+                id: f.id,
+                has_id: f.has_id,
+                type_: f.type_,
+                geometry,
+                tags: t.tags[f.tags.start as usize..f.tags.end as usize].to_vec(),
+                ..Default::default()
+            });
+        }
+        result.layers.push(layer);
+    }
+    Ok(result)
+}
+
 #[cfg(all(test, feature = "mlt"))]
 mod tests {
     use mlt_core::geo_types::Geometry;

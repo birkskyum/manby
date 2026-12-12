@@ -20,6 +20,8 @@ categories = ["science::geo", "command-line-utilities"]
 include = ["/src/**", "/README.md", "/DESIGN.md", "/LICENSE.md"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 # GeoParquet and Arrow input
 arrow-array = "60.1"
 arrow-buffer = "60.1"

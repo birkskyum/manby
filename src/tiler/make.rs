@@ -1028,7 +1028,12 @@ pub fn make_tile(octx: &Ctx<'_>, ort: &ReadTile, mp: &MakeParams) -> MakeResult 
 
     let mut line_detail = first_detail;
     let mut first_time = true;
+    let mut retried = false;
     while line_detail >= min_detail || line_detail == detail {
+        if retried {
+            crate::profile::tile_retry();
+        }
+        retried = true;
         if octx.failed.load(std::sync::atomic::Ordering::Relaxed) {
             res.len = -1;
             return res;

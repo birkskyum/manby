@@ -18,6 +18,8 @@ manby merge -o areas.pmtiles part-0.pmtiles part-1.pmtiles part-2.pmtiles part-3
 
 ## How the work is split
 
+For GeoJSONL, [prepare the input once](../updates/#reuse-input-across-machines) to share projected geometries and typed properties across machines.
+
 Every shard reads all of the input, so that every choice made from the whole input comes out the same, such as the zoom that `-zg` guesses or the zoom each feature first shows at. Each shard needs as much memory as the whole run, or `--memory-budget`.
 
 The tiles from the pivot zoom down are split by their tile at the pivot, in runs that each hold about as much work, and each shard makes the tiles in its run. Shard 0 also makes the zooms above the pivot. The pivot is zoom 6, kept between the minimum and the maximum zoom. `--shard-zoom` sets another.

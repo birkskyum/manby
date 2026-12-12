@@ -1,0 +1,377 @@
+//! Exercise the public command line, including rollback and tile payload parity.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Work(PathBuf);
+
+impl Work {
+    fn new() -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "manby-build-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let work = Self(path);
+        work.write(
+            "in.geojsonl",
+            format!(
+                "{}{}{}",
+                point(1, 30, 30),
+                point(2, -120, -50),
+                point(3, 110, 55)
+            ),
+        );
+        work
+    }
+    fn write(&self, name: &str, data: impl AsRef<[u8]>) {
+        fs::write(self.0.join(name), data).unwrap();
+    }
+    fn read(&self, name: &str) -> Vec<u8> {
+        fs::read(self.0.join(name)).unwrap()
+    }
+    fn run(&self, args: &str, input: &[u8], success: bool) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_manby"))
+            .args(args.split_whitespace())
+            .current_dir(&self.0)
+            .env("TIPPECANOE_MAX_THREADS", "2")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            success,
+            "{args}: {:?} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+    fn ok(&self, args: &str) -> Output {
+        self.run(args, &[], true)
+    }
+    fn tiles(&self, name: &str) -> BTreeMap<(u8, u32, u32), Vec<u8>> {
+        if name.ends_with(".pmtiles") {
+            let data = self.read(name);
+            tippecanoe::pmtiles_file::pmtiles_entries_tms(&data, 0, 32)
+                .into_iter()
+                .map(|e| {
+                    (
+                        (e.z, e.x, e.y),
+                        data[e.offset as usize..e.offset as usize + e.length as usize].to_vec(),
+                    )
+                })
+                .collect()
+        } else {
+            let db = rusqlite::Connection::open(self.0.join(name)).unwrap();
+            db.prepare("SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles")
+                .unwrap()
+                .query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+    }
+}
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn point(i: u32, x: i32, y: i32) -> String {
+    format!(
+        "{{\"type\":\"Feature\",\"id\":{i},\"properties\":{{\"label\":\"place {i}\",\"n\":{i}}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{x},{y}]}}}}\n"
+    )
+}
+
+fn gzip(input: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(input).unwrap();
+    gz.finish().unwrap()
+}
+
+#[test]
+fn store_commands_do_not_capture_tippecanoe_inputs_or_option_values() {
+    let w = Work::new();
+    w.ok("-q -z1 -l places -o reference.pmtiles in.geojsonl");
+    for name in ["prepare", "build", "update"] {
+        w.write(name, w.read("in.geojsonl"));
+        w.ok(&format!("{name} -q -z1 -l places -o {name}.pmtiles"));
+        assert_eq!(
+            w.tiles(&format!("{name}.pmtiles")),
+            w.tiles("reference.pmtiles")
+        );
+    }
+    w.ok("-q -z1 -l --updatable -o plain.pmtiles in.geojsonl");
+    assert!(!w.0.join("plain.pmtiles.manby").exists());
+    w.ok("-q -z1 -l --updatable --updatable -o stored.pmtiles in.geojsonl");
+    assert!(w.0.join("stored.pmtiles.manby").is_file());
+    assert_eq!(w.tiles("plain.pmtiles"), w.tiles("stored.pmtiles"));
+    w.write("--updatable", w.read("in.geojsonl"));
+    w.ok("-q -z1 -l places -o literal.pmtiles -- --updatable");
+    assert_eq!(w.tiles("literal.pmtiles"), w.tiles("reference.pmtiles"));
+}
+
+#[test]
+fn force_publishes_only_after_success() {
+    let w = Work::new();
+    for ext in ["mbtiles", "pmtiles"] {
+        let name = format!("old.{ext}");
+        let cmd = format!("-q -f -z1 -o {name}");
+        w.ok(&format!("{cmd} in.geojsonl"));
+        let old = w.read(&name);
+        w.run(&format!("{cmd} missing.geojson"), &[], false);
+        assert_eq!(w.read(&name), old);
+        let mut corrupt = gzip(&w.read("in.geojsonl"));
+        corrupt.truncate(corrupt.len() - 5);
+        w.run(&cmd, &corrupt, false);
+        assert_eq!(w.read(&name), old);
+        w.run(&cmd, point(7, 12, 34).as_bytes(), true);
+        assert_ne!(w.read(&name), old);
+        assert!(!w.tiles(&name).is_empty());
+    }
+    assert!(!fs::read_dir(&w.0).unwrap().any(|f| {
+        f.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".manby-")
+    }));
+}
+
+#[test]
+fn streamed_members_and_profile() {
+    let w = Work::new();
+    let mut input = Vec::new();
+    for i in 0..550 {
+        let line = point(i, i as i32 % 171, 25).replace(&format!("\"id\":{i},"), "");
+        input.extend_from_slice(line.trim().as_bytes());
+        input.resize((i as usize + 1) * 20000 - 1, b' ');
+        input.push(b'\n');
+    }
+    w.write("plain.json", &input);
+    let mut gz = gzip(&input[..12345]);
+    gz.extend(gzip(&input[12345..]));
+    w.write("in.json.gz", &gz);
+    let cmd = "-q -l places -z2 -r1 --memory-budget=64M --generate-ids --preserve-input-order";
+    w.ok(&format!("{cmd} -o reference.pmtiles plain.json"));
+    let out = w.run(&format!("{cmd} --profile -o pipe.pmtiles"), &gz, true);
+    let json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    let p = &json["profile"];
+    assert_eq!(p["features"], 550);
+    assert!(p["tiles"].as_u64().unwrap() > 0);
+    for key in [
+        "peak_rss_bytes",
+        "major_faults",
+        "tile_retries",
+        "zoom_retries",
+        "temp_write_bytes",
+    ] {
+        assert!(p.get(key).is_some());
+    }
+    let phases = p["phases"].as_array().unwrap();
+    assert_eq!(phases.first().unwrap()["phase"], "ingest");
+    assert_eq!(phases.last().unwrap()["phase"], "publish");
+    assert_eq!(
+        p["temp_write_bytes"],
+        phases
+            .iter()
+            .map(|v| v["temp_write_bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert_eq!(w.tiles("reference.pmtiles"), w.tiles("pipe.pmtiles"));
+    w.ok(&format!("{cmd} -P -o file.pmtiles in.json.gz"));
+    w.run(&format!("{cmd} -P -o parallel.pmtiles"), &input, true);
+    assert_eq!(w.tiles("file.pmtiles"), w.tiles("parallel.pmtiles"));
+    // Tippecanoe 2.82, two readers. Each 20,000-byte record ends in a newline.
+    // A new parallel read begins after row 501, just past 10 MB. Each reader's
+    // starting ID depends on the byte offset, including in the second read.
+    let mut tile = tippecanoe::mvt::MvtTile::default();
+    assert!(tile.decode(&w.tiles("parallel.pmtiles")[&(0, 0, 0)], &mut false));
+    let ids: Vec<_> = tile.layers[0].features.iter().map(|f| f.id).collect();
+    let expected: Vec<_> = (1..=251)
+        .chain(5_020_000..5_020_250)
+        .chain(10_020_001..10_020_026)
+        .chain(10_520_000..10_520_024)
+        .collect();
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn update_moves_deletes_and_rolls_back() {
+    let w = Work::new();
+    let updated = point(1, 30, 30).replace("place 1", "updated");
+    let edits = format!(
+        "{}{}{{\"type\":\"Feature\",\"id\":3,\"geometry\":null}}\n",
+        point(2, -30, 47),
+        point(4, -120, 30)
+    );
+    w.write("edits.geojsonl", edits);
+    w.write(
+        "full.geojsonl",
+        format!("{updated}{}{}", point(2, -30, 47), point(4, -120, 30)),
+    );
+    for ext in ["mbtiles", "pmtiles"] {
+        let name = format!("world.{ext}");
+        let fresh = format!("fresh.{ext}");
+        let cmd = "-q -l places -z4";
+        w.ok(&format!("{cmd} --updatable -o {name} in.geojsonl"));
+        let before = w.read(&name);
+        let bad = format!("{}{{\"type\":\"Feature\",\"id\":5}}\n", point(5, 10, 10));
+        w.run(&format!("update {name} -"), bad.as_bytes(), false);
+        assert_eq!(w.read(&name), before);
+        let out = w.run(&format!("update {name} -"), updated.as_bytes(), true);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Tile passes reused ")
+                && !stderr.contains("reused 0,")
+                && !stderr.contains("rebuilt 0"),
+            "{stderr}"
+        );
+        w.ok(&format!("update {name} edits.geojsonl"));
+        w.ok(&format!("{cmd} -o {fresh} full.geojsonl"));
+        assert_eq!(w.tiles(&name), w.tiles(&fresh));
+        w.write(&name, b"another archive");
+        w.run(&format!("update {name} edits.geojsonl"), &[], false);
+        assert_eq!(w.read(&name), b"another archive");
+    }
+}
+
+#[test]
+fn updated_zoom_thresholds_match_a_full_build() {
+    let w = Work::new();
+    let mut base = String::new();
+    let mut more = String::new();
+    for i in 0..160 {
+        base += &point(i, -165 + (i % 53) as i32, 15 + (i % 41) as i32);
+        more += &point(160 + i, 120 + (i % 21) as i32, 15 + (i % 13) as i32);
+    }
+    let flags = "-q -z4 -l places -O30 --drop-densest-as-needed";
+    w.run(
+        &format!("--updatable {flags} -o world.pmtiles -"),
+        base.as_bytes(),
+        true,
+    );
+    let out = w.run("update world.pmtiles -q --profile -", more.as_bytes(), true);
+    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(report["profile"]["zoom_retries"].as_u64().unwrap() > 0);
+    let repeat = w.run("update world.pmtiles -q --profile -", b"", true);
+    let report: serde_json::Value = serde_json::from_slice(&repeat.stderr).unwrap();
+    let profile = &report["profile"];
+    assert!(profile["tile_passes_reused"].as_u64().unwrap() > 0);
+    assert_eq!(profile["tile_passes_rebuilt"], 0);
+    w.run(
+        &format!("{flags} -o fresh.pmtiles"),
+        (base + &more).as_bytes(),
+        true,
+    );
+    assert_eq!(w.tiles("world.pmtiles"), w.tiles("fresh.pmtiles"));
+}
+
+#[test]
+fn shards_share_read_only_projected_features() {
+    let w = Work::new();
+    let input = String::from_utf8(w.read("in.geojsonl")).unwrap()
+        + r#"{"type":"Feature","properties":{"k":true},"geometry":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]]]}}"#;
+    w.write("in.geojsonl", input);
+    w.ok("prepare -l places -z4 -o data.manby in.geojsonl");
+    w.ok("-q -l places -z4 -o reference.pmtiles in.geojsonl");
+    fs::remove_file(w.0.join("in.geojsonl")).unwrap();
+    let before = w.read("data.manby");
+    w.ok("build data.manby -q --shard 0/2 -o a.pmtiles");
+    w.ok("build data.manby -q --shard 1/2 -o b.pmtiles");
+    w.ok("merge -q -o merged.pmtiles a.pmtiles b.pmtiles");
+    assert_eq!(before, w.read("data.manby"));
+    assert_eq!(w.tiles("merged.pmtiles"), w.tiles("reference.pmtiles"));
+}
+
+#[cfg(feature = "mlt")]
+#[test]
+fn mlt_decode_and_overzoom() {
+    let w = Work::new();
+    for (output, path) in [
+        ("-o a.pmtiles", "a.pmtiles"),
+        ("-o b.mbtiles", "b.mbtiles"),
+        ("-e dir", "dir"),
+    ] {
+        w.ok(&format!("-q -z0 --tile-format=mlt {output} in.geojsonl"));
+        let report = manby::stats::report(w.0.join(path).to_str().unwrap(), true, 1).unwrap();
+        assert_eq!(report.format, "MLT");
+        assert_eq!(report.zooms[0].layers.values().next().unwrap().features, 3);
+        for coords in ["", "0 0 0"] {
+            let out = w.ok(&format!("decode {path} {coords}"));
+            let s = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                s.contains("place 1") && s.contains("place 2") && s.contains("place 3"),
+                "{s}"
+            );
+        }
+    }
+    for path in ["child.mlt", "child.pbf"] {
+        w.ok(&format!("overzoom -o {path} dir/0/0/0.mlt 0/0/0 1/1/0"));
+        let decoded = w.ok(&format!("decode {path} 1 1 0"));
+        let s = String::from_utf8(decoded.stdout).unwrap();
+        assert!(s.contains("place 1") && !s.contains("place 2"), "{s}");
+    }
+}
+
+#[test]
+fn streamed_collection_splits_only_between_features() {
+    let w = Work::new();
+    let mut input =
+        String::from(r#"{"type":"FeatureCollection","bbox":[-120,0,120,45],"features":["#);
+    for i in 0..115 {
+        if i != 0 {
+            input.push_str(",\n");
+        }
+        let row = point(i, i as i32, 25).replace("place", r#"fake },{ ] \" , ["#);
+        input.push_str(row.trim());
+        input.push_str(&" ".repeat(85000));
+    }
+    input.push_str("],\"tail\":[{},{}]}");
+    w.write("collection.json", &input);
+    let flags = "-q -l places -z2 --memory-budget=64M --generate-ids";
+    w.ok(&format!("{flags} -o reference.pmtiles collection.json"));
+    let r = w.run(
+        &format!("{flags} --profile -o incoming.pmtiles"),
+        input.as_bytes(),
+        true,
+    );
+    let profile: serde_json::Value = serde_json::from_slice(&r.stderr).unwrap();
+    assert_eq!(profile["profile"]["features"], 115);
+    assert_eq!(profile["profile"]["phases"][0]["temp_write_bytes"], 0);
+    assert_eq!(w.tiles("reference.pmtiles"), w.tiles("incoming.pmtiles"));
+}
+
+#[test]
+fn store_rejects_duplicate_ids_and_unsupported_recipes() {
+    let w = Work::new();
+    let source = point(5, 0, 0) + &point(5, 12, 12);
+    w.run(
+        "--updatable -q -z1 -o dup.pmtiles -",
+        source.as_bytes(),
+        false,
+    );
+    assert!(!w.0.join("dup.pmtiles").exists());
+    assert!(!w.0.join("dup.pmtiles.manby").exists());
+    w.ok("prepare -z1 -o store.manby in.geojsonl");
+    let db = rusqlite::Connection::open(w.0.join("store.manby")).unwrap();
+    db.execute(
+        "UPDATE meta SET recipe=?",
+        [r#"["--output=surprise.pmtiles"]"#],
+    )
+    .unwrap();
+    drop(db);
+    w.run("build store.manby -o regular.pmtiles", &[], false);
+    assert!(!w.0.join("surprise.pmtiles").exists());
+    assert!(!w.0.join("regular.pmtiles").exists());
+}

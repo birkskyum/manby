@@ -250,6 +250,9 @@ impl PmtilesSink {
             f.write_all_at(bytes, at)
                 .map_err(|e| Error::new(EXIT_WRITE, io_message("PMTiles spill file", &e)))
         });
+        if written.is_ok() {
+            crate::profile::temporary(bytes.len());
+        }
         if written.is_err() {
             self.failed.store(true, Ordering::Relaxed);
         }

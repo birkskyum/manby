@@ -442,6 +442,7 @@ impl Layout<'_> {
             left: 0,
             pos: 0,
             base: 0,
+            last_point: (0, 0),
             loaded_chunk: u32::MAX,
             chunk_buf: Vec::new(),
         }
@@ -533,6 +534,7 @@ struct Cursor<'a> {
     left: u32,
     pos: usize,
     base: u32,
+    last_point: (i64, i64),
     loaded_chunk: u32,
     chunk_buf: Vec<u8>,
 }
@@ -562,6 +564,7 @@ impl Cursor<'_> {
             self.left = r.count;
             self.pos = r.start as usize;
             self.base = 0;
+            self.last_point = (0, 0);
             if let LayoutData::Chunks { spool, chunks } = self.layout.data
                 && r.chunk != self.loaded_chunk
             {
@@ -579,6 +582,16 @@ impl Cursor<'_> {
         self.base = fi;
         let gap = get_varint(data, &mut self.pos);
         let n = get_varint(data, &mut self.pos) as usize;
+        // Empty geometries never enter a child. Zero denotes a single
+        // MoveTo relative to the previous single point in this run.
+        if n == 0 {
+            self.last_point.0 += get_zigzag(data, &mut self.pos);
+            self.last_point.1 += get_zigzag(data, &mut self.pos);
+            let (x, y) = (self.last_point.0 << shift, self.last_point.1 << shift);
+            geometry.push(Draw::new(VT_MOVETO, x, y));
+            *bbox = [x, y, x, y];
+            return Ok(Some((fi, gap)));
+        }
         geometry.reserve(n);
         *bbox = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
         let (mut x, mut y) = (0i64, 0i64);
@@ -901,6 +914,7 @@ struct ChildPart {
     /// The last feature written, and the one the deltas count from.
     last: u32,
     base: u32,
+    last_point: (i64, i64),
 }
 
 struct ChunkOut {
@@ -1807,6 +1821,7 @@ fn rewrite(
                         vertices: 0,
                         last: NO_FEATURE,
                         base: 0,
+                        last_point: (0, 0),
                     });
                     children.len() - 1
                 }
@@ -1835,6 +1850,7 @@ fn rewrite(
                     prev: part.last,
                 });
                 part.base = 0;
+                part.last_point = (0, 0);
             }
             let run = part.runs.last_mut().unwrap();
             run.count += 1;
@@ -1847,6 +1863,17 @@ fn rewrite(
             part.base = fi;
             part.last = fi;
             put_varint(scratch, gap);
+            if aligned && geometry.len() == 1 && geometry[0].op == VT_MOVETO {
+                let x = (geometry[0].x + sx as i64 - cox) >> shift;
+                let y = (geometry[0].y + sy as i64 - coy) >> shift;
+                scratch.push(0);
+                put_zigzag(scratch, x - part.last_point.0);
+                put_zigzag(scratch, y - part.last_point.1);
+                part.last_point = (x, y);
+                part.data.extend_from_slice(scratch);
+                yo += 1;
+                continue;
+            }
             put_varint(scratch, geometry.len() as u64);
             let (mut px, mut py) = (0i64, 0i64);
             if aligned {

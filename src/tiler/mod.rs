@@ -7,6 +7,7 @@
 //! then works on those candidates without reading them again.
 
 mod accum;
+pub(crate) mod cache;
 mod encode;
 mod engine;
 pub(crate) use engine::merge_tilestats;
@@ -361,11 +362,21 @@ pub fn tile_with(
     topts: &TileOptions,
     sink: &dyn TileSink,
 ) -> crate::Result<TileStats> {
+    tile_with_cache(store, topts, sink, None)
+}
+
+pub(crate) fn tile_with_cache(
+    store: &FeatureStore,
+    topts: &TileOptions,
+    sink: &dyn TileSink,
+    cache: Option<&crate::update::Build>,
+) -> crate::Result<TileStats> {
     let threads = crate::pool::threads(topts.threads);
     let pool = crate::pool::Pool::new(threads)?;
     let started = std::time::Instant::now();
     let helpers = std::sync::Arc::new(util::Helpers::new(threads.saturating_sub(1)));
-    let ctx = pool.install(|| engine::Ctx::new(store, topts, helpers));
+    let mut ctx = pool.install(|| engine::Ctx::new(store, topts, helpers));
+    ctx.cache = cache;
     let root = pool.install(|| engine::root_input(&ctx));
     if topts.timing {
         eprintln!("setup {:.3}s", started.elapsed().as_secs_f64());

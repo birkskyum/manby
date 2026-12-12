@@ -765,6 +765,12 @@ pub fn merge(o: &MergeOptions) -> Result<MergeSummary> {
         .clone()
         .unwrap_or_else(|| o.output.path().unwrap_or_default().to_string());
     let metadata = meta.metadata(&name, &stats);
+    if stats.incomplete && sink.replacing() {
+        return Err(crate::Error::new(
+            tippecanoe::errors::EXIT_INCOMPLETE,
+            "Incomplete build, keeping existing archive",
+        ));
+    }
     sink.finish_with(&metadata, &meta.extra())?;
 
     if stats.incomplete && !o.quiet {

@@ -217,18 +217,30 @@ impl Out {
 
 /// Sorts `store.features` and fills in `feature_minzoom`. Returns the zoom plan.
 pub fn order(store: &mut FeatureStore, options: &Options) -> crate::Result<Plan> {
+    order_profiled(store, options, &mut None)
+}
+pub(crate) fn order_profiled(
+    store: &mut FeatureStore,
+    options: &Options,
+    profile: &mut Option<crate::profile::Profile>,
+) -> crate::Result<Plan> {
     let threads = options.thread_count();
     let pool = crate::pool::Pool::new(threads)?;
     let mut out = Out {
         quiet: options.quiet,
         err: Vec::new(),
     };
-    let r = pool.install(|| order1(store, options, &mut out));
+    let r = pool.install(|| order1(store, options, &mut out, profile));
     out.flush();
     r
 }
 
-fn order1(store: &mut FeatureStore, o: &Options, out: &mut Out) -> crate::Result<Plan> {
+fn order1(
+    store: &mut FeatureStore,
+    o: &Options,
+    out: &mut Out,
+    profile: &mut Option<crate::profile::Profile>,
+) -> crate::Result<Plan> {
     let mut maxzoom = o.maxzoom;
     let minzoom = o.minzoom;
     let mut basezoom = o.basezoom;
@@ -250,14 +262,23 @@ fn order1(store: &mut FeatureStore, o: &Options, out: &mut Out) -> crate::Result
         phase.message("Sorting features...");
     }
     store.sort_features();
+    if let Some(p) = profile {
+        p.mark("sort");
+    }
     if large {
         phase.message("Laying out geometry...");
     }
     store.lay_out_in_order(o.memory_budget() / 4);
+    if let Some(p) = profile {
+        p.mark("geometry");
+    }
     if large {
         phase.message("Laying out attributes...");
     }
     store.number_values_in_order(o.memory_budget() / 4);
+    if let Some(p) = profile {
+        p.mark("attributes");
+    }
     phase.finish();
 
     let features = &store.features;

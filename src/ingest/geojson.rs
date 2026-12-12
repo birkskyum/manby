@@ -938,7 +938,14 @@ fn serialize_geojson_feature1(
         full_values,
     };
 
-    serialize_feature(chunk, r.cfg, &mut sf, &tippecanoe_layername);
+    if let Some(records) = &mut chunk.preparing {
+        records.push(super::prepared::Projected::capture(
+            sf,
+            &tippecanoe_layername,
+        ));
+    } else {
+        serialize_feature(chunk, r.cfg, &mut sf, &tippecanoe_layername);
+    }
     Ok(())
 }
 

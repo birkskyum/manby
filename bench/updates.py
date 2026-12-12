@@ -12,10 +12,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build(binary, args, workers):
+def build(binary, args, runtime):
     command = [binary, *args]
     start = 2 if args[0] == "update" else 1
-    command[start:start] = ["-q", "--profile", f"--threads={workers}"]
+    command[start:start] = runtime
     p = subprocess.run(command,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode:
@@ -42,10 +42,11 @@ def contents(path):
     return digest.digest()
 
 
-def benchmark(args, work):
+def geojson_inputs(args, work):
     original = work / "input.geojsonl"
     revised = work / "revised.geojsonl"
-    edit = work / "change.geojsonl"
+    change = work / "change.geojsonl"
+    undo = work / "undo.geojsonl"
     # Assign the same stable IDs in every build. Keep the original formatting
     # of numeric attributes and coordinates, including those on the edited row.
     with args.input.open("rb") as src, original.open("wb") as before, revised.open("wb") as after:
@@ -55,30 +56,71 @@ def benchmark(args, work):
             row = b'{"id":%d,' % i + line[1:]
             before.write(row)
             if i == 1:
+                undo.write_bytes(row)
                 first = row
                 row = row.replace(b'"properties":{', b'"properties":{"revised":true,', 1)
                 if row == first:
                     raise ValueError("expected nonempty properties")
-                changed = row
+                change.write_bytes(row)
             after.write(row)
+    return original, revised, change, undo
+
+
+def parquet_inputs(args, work):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    revised = work / "revised.parquet"
+    change = work / "change.parquet"
+    undo = work / "undo.parquet"
+    with pq.ParquetFile(args.input) as src:
+        schema = src.schema_arrow
+        if not src.metadata.num_rows or "revised" in schema.names:
+            raise ValueError("expected a nonempty table without a revised column")
+        # Leave the original file in place. Null attributes on the other rows
+        # have no representation in a tile, just as in the GeoJSONL benchmark.
+        schema = schema.append(pa.field("revised", pa.bool_()))
+        with pq.ParquetWriter(revised, schema) as dst:
+            for i, batch in enumerate(src.iter_batches()):
+                if i == 0:
+                    pq.write_table(pa.Table.from_batches([batch.slice(0, 1)]), undo)
+                    flag = pa.array([True] + [None] * (len(batch) - 1))
+                else:
+                    flag = pa.nulls(len(batch), type=pa.bool_())
+                updated = pa.RecordBatch.from_arrays([*batch.columns, flag], schema=schema)
+                if i == 0:
+                    pq.write_table(pa.Table.from_batches([updated.slice(0, 1)]), change)
+                dst.write_batch(updated)
+    return args.input, revised, change, undo
+
+
+def benchmark(args, work):
+    runtime = ["-q", "--profile", f"--threads={args.threads}"]
+    if args.memory_budget:
+        runtime.append(f"--memory-budget={args.memory_budget}")
     flags = ["-l", "features", f"-z{args.zoom}"]
+    if args.input.suffix in (".parquet", ".geoparquet"):
+        original, revised, change, undo = parquet_inputs(args, work)
+        flags.append(f"--use-attribute-for-id={args.id_column}")
+    else:
+        original, revised, change, undo = geojson_inputs(args, work)
     versions = [args.binary] + ([args.baseline] if args.baseline else [])
     archives = [work / f"world{i}.pmtiles" for i in range(len(versions))]
     for binary, output in zip(versions, archives):
-        build(binary, ["--updatable", *flags, "-o", output, original], args.threads)
+        build(binary, ["--updatable", *flags, "-o", output, original], runtime)
     times = [[] for _ in versions]
     full_times = []
     fresh = work / "fresh.pmtiles"
     for i in range(args.runs + 1):
-        edit.write_bytes(changed if i % 2 == 0 else first)
+        edit = change if i % 2 == 0 else undo
         jobs = list(range(len(versions) + 1))
         for j in jobs if i % 2 == 0 else reversed(jobs):
             if j == len(versions):
                 p = build(args.binary, ["-f", *flags, "-o", fresh,
-                                        revised if i % 2 == 0 else original], args.threads)
+                                        revised if i % 2 == 0 else original], runtime)
                 target, label = full_times, "full"
             else:
-                p = build(versions[j], ["update", archives[j], edit], args.threads)
+                p = build(versions[j], ["update", archives[j], edit], runtime)
                 target, label = times[j], str(versions[j])
             if i:
                 target.append(p["seconds"])
@@ -100,6 +142,8 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--zoom", type=int, default=14)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--memory-budget")
+    parser.add_argument("--id-column", default="id", help="positive integer ID column for GeoParquet")
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
     if args.runs < 1:

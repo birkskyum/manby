@@ -18,7 +18,7 @@ manby merge -o areas.pmtiles part-0.pmtiles part-1.pmtiles part-2.pmtiles part-3
 
 ## How the work is split
 
-For GeoJSONL, [prepare the input once](../updates/#reuse-input-across-machines) to share projected geometries and typed properties across machines.
+For GeoJSONL or GeoParquet, [prepare the input once](../updates/#reuse-input-across-machines) to share projected geometries and typed properties across machines.
 
 Every shard reads all of the input, so that every choice made from the whole input comes out the same, such as the zoom that `-zg` guesses or the zoom each feature first shows at. Each shard needs as much memory as the whole run, or `--memory-budget`.
 

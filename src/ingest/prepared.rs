@@ -107,19 +107,32 @@ struct Batch {
 impl Batch {
     fn decode(&self, layers: &[String], cfg: &Config<'_>) -> crate::Result<Chunk> {
         let mut chunk = Chunk::new(layers);
+        // As in the regular readers, grow on the heap so workers don't
+        // contend on the pager lock at every reallocation. Let an oversized
+        // feature spill directly, then settle each chunk just once.
+        if self.bytes.len() <= 32 << 20 {
+            crate::buf::on_heap(|| self.read_into(&mut chunk, cfg))?;
+        } else {
+            self.read_into(&mut chunk, cfg)?;
+        }
+        chunk.finish();
+        Ok(chunk)
+    }
+
+    fn read_into(&self, chunk: &mut Chunk, cfg: &Config<'_>) -> crate::Result<()> {
         let mut start = 0;
         for &end in &self.ends {
             let features: Vec<Projected> =
                 serde_json::from_slice(&self.bytes[start..end]).map_err(invalid)?;
             for f in features {
-                f.add(&mut chunk, cfg)?;
+                f.add(chunk, cfg)?;
             }
             if chunk.fatal.is_some() {
                 break;
             }
             start = end;
         }
-        Ok(chunk)
+        Ok(())
     }
 }
 

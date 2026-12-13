@@ -1,5 +1,11 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.20](https://github.com/birkskyum/manby/compare/v0.2.19...v0.2.20) - 2026-12-13
+
+### Added
+
+- Support incremental GeoParquet builds and parallel feature store reads ([#151](https://github.com/birkskyum/manby/pull/151))
+
 ## [0.2.19](https://github.com/birkskyum/manby/compare/v0.2.18...v0.2.19) - 2026-12-12
 
 ### Faster or smaller

@@ -1618,9 +1618,9 @@ dependencies = [
 
 [[package]]
 name = "mlt-core"
-version = "0.26.0"
+version = "0.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7661cb09e0b13515017c4379abe73f37d18348aaf40389e4744aa9cb8b2f9ac7"
+checksum = "a8afc2a1616910c0b870c43e83a4a59e843e0459c4d8933f0856538464217060"
 dependencies = [
  "bitvec",
  "bytemuck",

@@ -38,7 +38,7 @@ pub use key::TieBreak;
 use crate::mlt::{MltProfile, MltSettings, TileFormat};
 use crate::options::Output;
 use crate::sink::{self, SinkSettings};
-use crate::{Error, Result};
+use crate::{Error, Result, TileGrid};
 use merge::{Group, Queue, Reader, Settings};
 use source::Source;
 use stats::{Accum, std_max, std_min};
@@ -282,6 +282,24 @@ fn resolve_tile_format(o: &JoinOptions, sources: &[Source]) -> Result<TileFormat
     Ok(output_format)
 }
 
+/// The grid that the inputs' tiles are cut on, which must be the same one.
+fn common_grid(o: &JoinOptions, sources: &[Source]) -> Result<Option<TileGrid>> {
+    let Some(first) = sources.first() else {
+        return Ok(None);
+    };
+    if let Some(other) = sources.iter().find(|s| s.grid != first.grid) {
+        let on = |s: &Source| match &s.grid {
+            Some(g) => format!("{} has tiles on the grid {}", s.name, g),
+            None => format!("{} has Web Mercator tiles", s.name),
+        };
+        return Err(Error::new(
+            EXIT_ARGS,
+            format!("{}: {}, but {}", o.program, on(first), on(other)),
+        ));
+    }
+    Ok(first.grid.clone())
+}
+
 /// Opens the output as tile-join does, with its messages.
 fn open_output(o: &JoinOptions, tile_format: TileFormat) -> Result<Box<dyn sink::TileSink>> {
     check_existing_pmtiles(o)?;
@@ -324,6 +342,7 @@ fn join_in_pool(o: &JoinOptions, threads: usize) -> Result<JoinSummary> {
     };
     let sources = open(input_names)?;
     let output_format = resolve_tile_format(o, &sources)?;
+    let grid = common_grid(o, &sources)?;
     let sink = open_output(o, output_format)?;
 
     let mut queue = Queue::new();
@@ -464,6 +483,13 @@ fn join_in_pool(o: &JoinOptions, threads: usize) -> Result<JoinSummary> {
     st.maxlon2 = std_max(bounds.maxlon2, st.maxlon2);
     st.minlat2 = std_min(bounds.minlat, st.minlat2);
     st.maxlat2 = std_max(bounds.maxlat, st.maxlat2);
+    if let Some(grid) = &grid
+        && bounds.world[0] <= bounds.world[2]
+    {
+        let (b, narrower) = grid.bounds(bounds.world.map(|v| v.clamp(0, 1 << 32)));
+        [st.minlon, st.minlat, st.maxlon, st.maxlat] = b;
+        [st.minlon2, st.minlat2, st.maxlon2, st.maxlat2] = narrower;
+    }
 
     let mut info = SourceInfo::default();
     for &r in &queue.order {
@@ -547,7 +573,10 @@ fn join_in_pool(o: &JoinOptions, threads: usize) -> Result<JoinSummary> {
         1,
     );
     let t = std::time::Instant::now();
-    sink.finish(&m)?;
+    match &grid {
+        Some(grid) => sink.finish_with(&m, &grid.metadata())?,
+        None => sink.finish(&m)?,
+    }
     if o.timing {
         eprintln!(
             "output {:.3}s, {:.3}s in all",

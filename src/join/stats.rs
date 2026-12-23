@@ -119,6 +119,8 @@ pub struct Accum {
     pub maxlon: f64,
     pub minlon2: f64,
     pub maxlon2: f64,
+    /// The same in world coordinates, for tiles on a grid (`--tile-grid`).
+    pub world: [i64; 4],
 }
 
 impl Accum {
@@ -133,6 +135,7 @@ impl Accum {
             maxlon: i32::MIN as f64,
             minlon2: i32::MAX as f64,
             maxlon2: i32::MIN as f64,
+            world: [i64::MAX, i64::MAX, i64::MIN, i64::MIN],
         }
     }
 
@@ -156,6 +159,8 @@ impl Accum {
 
     /// Takes in the world coordinates of what an input layer added to a tile.
     pub fn bounds(&mut self, minx: i64, miny: i64, maxx: i64, maxy: i64, minx2: i64, maxx2: i64) {
+        self.add_world([minx, miny, maxx, maxy]);
+
         let (lon1, lat1) = tile2lonlat(minx, maxy, 32);
         let (lon2, lat2) = tile2lonlat(maxx, miny, 32);
 
@@ -169,6 +174,13 @@ impl Accum {
 
         self.minlon2 = std_min(self.minlon2, std_min(lon1, lon2));
         self.maxlon2 = std_max(self.maxlon2, std_max(lon1, lon2));
+    }
+
+    fn add_world(&mut self, b: [i64; 4]) {
+        for i in 0..2 {
+            self.world[i] = self.world[i].min(b[i]);
+            self.world[i + 2] = self.world[i + 2].max(b[i + 2]);
+        }
     }
 
     /// The layers as tippecanoe-rs's layer map, for `merge_layermaps`.
@@ -206,5 +218,6 @@ impl Accum {
         self.maxlon = std_max(self.maxlon, o.maxlon);
         self.minlon2 = std_min(self.minlon2, o.minlon2);
         self.maxlon2 = std_max(self.maxlon2, o.maxlon2);
+        self.add_world(o.world);
     }
 }

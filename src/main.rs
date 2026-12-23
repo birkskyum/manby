@@ -50,6 +50,16 @@ const TOOLS: [(&str, &str, fn()); 4] = [
 ];
 
 fn decode() {
+    for path in std::env::args().skip(1) {
+        let opened =
+            manby::serve::tileset::Tileset::new(&path, String::new()).and_then(|t| t.opened());
+        if let Some(grid) = opened.ok().and_then(|o| o.grid.clone()) {
+            eprintln!(
+                "Warning: {} has tiles on a grid of {}, whose positions are printed as if they were Web Mercator's",
+                path, grid.crs
+            );
+        }
+    }
     tippecanoe::decode::main_with_mlt(Some(manby::mlt::as_tile));
 }
 

@@ -275,13 +275,15 @@ def _is_geodataframe(data: Any) -> bool:
     )
 
 
-def _arrow(data: Any) -> Any:
-    """``data`` as an object with an Arrow stream, or None if it is a path."""
+def _arrow(data: Any, grid: Any = None) -> Any:
+    """``data`` as an object with an Arrow stream, or None if it is a path.
+    A GeoDataFrame in the CRS of ``tile_grid`` is left in it."""
     if isinstance(data, (str, bytes, os.PathLike)):
         return None
     if _is_geodataframe(data):
         crs = data.crs
-        if crs is not None and crs.to_epsg() not in (4326, 3857):
+        own = "EPSG:%s" % str(grid or "").split(",")[0].strip().rpartition(":")[2]
+        if crs is not None and crs.to_epsg() not in (4326, 3857) and "EPSG:%s" % crs.to_epsg() != own:
             data = data.to_crs(4326)
         return data.to_arrow(geometry_encoding="WKB")
     if hasattr(data, "__arrow_c_stream__"):
@@ -385,7 +387,7 @@ def tile(
                 os.mkdir(os.path.join(tmp, "gdal-%d" % i))
                 d = _read_gdal(source, name, os.path.join(tmp, "gdal-%d" % i, _gdal_stem(source)))
             read.append((name, d))
-            stream = _arrow(d)
+            stream = _arrow(d, options.get("tile_grid"))
             if stream is None:
                 if name is None:
                     argv.append(os.fspath(d))

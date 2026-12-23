@@ -17,6 +17,7 @@ manby takes [tippecanoe's options](https://github.com/felt/tippecanoe#readme), a
 | `--shard-zoom=Z` | The zoom whose tiles the shards split, 6 unless given. |
 | `--largest-maximum-zoom-guess=Z` | Chooses the maximum zoom as `-zg` does, but no higher than `Z`. |
 | `--bbox=MINLON,MINLAT,MAXLON,MAXLAT` | Keeps the rows of GeoParquet and Arrow inputs whose bounding boxes overlap the box. See [GeoParquet, Arrow and object storage](../../guides/geoparquet/). |
+| `--tile-grid=CRS,LEFT,TOP,SIZE` | Cuts the tiles on a grid in another coordinate system than Web Mercator, where tile 0/0/0 is a square of `SIZE` units whose top left corner is at `LEFT`, `TOP`. See [Tiles in another CRS](../../guides/tile-grids/). |
 | `--h3` | Bins each layer's points into H3 hexagons below a base zoom. See [H3 hexagons and categories](../../guides/h3/). |
 | `--h3-base-zoom=Z` | The zoom from which the points themselves show, two below the maximum zoom unless given. Implies `--h3`. |
 | `--h3-categories=NAME` | Counts the values of an attribute in each hexagon. Implies `--h3`. |

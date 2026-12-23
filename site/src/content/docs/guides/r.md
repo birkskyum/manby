@@ -27,7 +27,7 @@ tile(nc, "nc.pmtiles", layer = "counties", maximum_zoom = "g", coalesce_densest_
 
 The options are tippecanoe's long options, with `_` for `-`, `TRUE` for a flag and a vector to repeat one. Unnamed arguments are passed as they are, such as `"-zg"`. An existing tileset is overwritten, unless `force = FALSE`. If manby fails, the error has the class `manby_error` and tippecanoe's exit status in `status`.
 
-An sf data frame in a CRS other than WGS 84 or Web Mercator is reprojected to WGS 84 first. Factors become text and quantities with units become numbers, as GDAL writes them.
+An sf data frame in a CRS other than WGS 84 or Web Mercator is reprojected to WGS 84 first, unless it is that of [`tile_grid`](../tile-grids/). Factors become text and quantities with units become numbers, as GDAL writes them.
 
 A file in a format that manby does not read, such as KML, GPX or OpenStreetMap, is read with sf, or with DuckDB if sf is not installed. See [Shapefile, GeoPackage and GDAL](../other-formats/#from-r-and-python).
 

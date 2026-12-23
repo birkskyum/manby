@@ -143,14 +143,15 @@ impl TileGrid {
             && (self.size - 2.0 * half).abs() < 0.01
     }
 
-    /// The meters, near enough, in a unit of world coordinates.
-    pub(crate) fn meters_per_unit(&self) -> f64 {
+    /// How long the world's side is on the ground, against Web Mercator's at
+    /// the equator, for the distances that `-zg` reports.
+    pub(crate) fn ground(&self) -> f64 {
         let unit = match Transform::new(&self.crs, LONLAT) {
             Ok(t) if t.from_degrees => 111319.49,
             Ok(t) => t.from.to_meter(),
             Err(_) => 1.0,
         };
-        self.size * unit / WORLD
+        self.size * unit / 40075016.68
     }
 
     /// Longitudes and latitudes of world coordinates, for the metadata.
@@ -614,11 +615,11 @@ mod tests {
     }
 
     #[test]
-    fn units() {
-        let per = |s: &str| grid(s).meters_per_unit() * WORLD;
-        assert_eq!(per(LV95), 1024000.0);
-        assert!((per("EPSG:4326,-180,180,360") - 40075016.0).abs() < 1000.0);
+    fn ground() {
+        let meters = |s: &str| grid(s).ground() * 40075016.68;
+        assert!((meters(LV95) - 1024000.0).abs() < 1.0);
+        assert!((meters("EPSG:4326,-180,180,360") - 40075016.0).abs() < 1000.0);
         // New York's grid is in US feet
-        assert!((per("EPSG:2263,0,1000000,1000000") - 304800.6).abs() < 0.1);
+        assert!((meters("EPSG:2263,0,1000000,1000000") - 304800.6).abs() < 0.1);
     }
 }

@@ -179,6 +179,35 @@ fn geoparquet_updates_match_full_builds() {
 }
 
 #[test]
+fn updates_tiles_on_a_grid() {
+    let w = Work::new();
+    w.write(
+        "in.geojsonl",
+        format!("{}{}", point(1, 7, 47), point(2, 9, 46)),
+    );
+    // moved, taken out, and one of two that the grid has no place for
+    let gone = "{\"type\":\"Feature\",\"id\":2,\"geometry\":null}\n";
+    let added = format!("{}{}", point(3, 10, 45), point(4, -120, -50));
+    w.write("edits", format!("{}{gone}{added}", point(1, 8, 47)));
+    w.write("after.geojsonl", format!("{}{added}", point(1, 8, 47)));
+    let grid = "--tile-grid=EPSG:2056,2419995.75,1350004.29,1024000";
+    let opts = format!("-q -z4 -r1 -l in {grid}");
+    w.ok(&format!("{opts} --updatable -o out.mbtiles in.geojsonl"));
+    w.ok("update -q out.mbtiles edits");
+    w.ok(&format!("{opts} -o after.mbtiles after.geojsonl"));
+    assert!(!w.tiles("out.mbtiles").is_empty());
+    assert_eq!(w.tiles("out.mbtiles"), w.tiles("after.mbtiles"));
+    let crs = |name: &str| -> String {
+        let db = rusqlite::Connection::open(w.0.join(name)).unwrap();
+        let sql = "SELECT group_concat(value) FROM (SELECT value FROM metadata \
+                   WHERE name IN ('crs', 'bounds') ORDER BY name)";
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(crs("out.mbtiles"), crs("after.mbtiles"));
+    assert!(crs("out.mbtiles").ends_with("EPSG:2056"));
+}
+
+#[test]
 fn geoparquet_rejects_ambiguous_ids_and_rolls_back_bad_edits() {
     let w = Work::new();
     let row = (Some(wkb(12.)), None);

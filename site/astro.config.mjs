@@ -52,6 +52,7 @@ export default defineConfig({
 						{ label: 'Incremental builds', slug: 'guides/updates' },
 						{ label: 'Builds split across machines', slug: 'guides/shards' },
 						{ label: 'Fitting each tile on its own', slug: 'guides/per-tile' },
+						{ label: 'Tiles in another CRS', slug: 'guides/tile-grids' },
 						{ label: 'H3 hexagons and categories', slug: 'guides/h3' },
 						{ label: 'Clusters as MapLibre makes them', slug: 'guides/supercluster' },
 					],

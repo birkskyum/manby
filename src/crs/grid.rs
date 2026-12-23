@@ -363,12 +363,12 @@ pub fn keep_placed(geom: &mut DrawVec, t: i32) -> bool {
         let mut part: Vec<Draw> = geom[i..j].iter().filter(|d| placed(d)).copied().collect();
         let cut = part.len() < j - i;
         i = j;
-        if cut && t == VT_POLYGON {
-            if let (Some(&a), Some(b)) = (part.first(), part.last())
-                && (a.x, a.y) != (b.x, b.y)
-            {
-                part.push(a);
-            }
+        if cut
+            && t == VT_POLYGON
+            && let (Some(&a), Some(b)) = (part.first(), part.last())
+            && (a.x, a.y) != (b.x, b.y)
+        {
+            part.push(a);
         }
         let short = cut && part.len() < if t == VT_POLYGON { 4 } else { 2 };
         if t == VT_POLYGON {

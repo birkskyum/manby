@@ -22,7 +22,7 @@ use super::serialize::{Config, InFeature, serialize_feature};
 pub fn json_context(j: Ref<'_, '_>) -> Vec<u8> {
     let mut s = j.stringify();
     if s.len() >= 500 {
-        s.truncate(497);
+        s.truncate(tippecanoe::text::truncate_bytes(&s, 497).len());
         s.extend_from_slice(b"...");
     }
     // fprintf("%s") stops at a NUL

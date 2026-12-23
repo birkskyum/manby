@@ -59,7 +59,7 @@ pub fn json_context(j: JsonRef<'_>) {
     let mut s = j.stringify_raw();
 
     if s.len() >= 500 {
-        s.truncate(497);
+        s.truncate(crate::text::truncate_bytes(&s, 497).len());
         s.extend_from_slice(b"...");
     }
 

@@ -536,6 +536,17 @@ pub fn tilejson(t: &Tileset, o: &tileset::Opened, base: &str) -> String {
     if let Some(h3) = &o.h3 {
         s += &format!(",\"manby_h3\":{}", h3);
     }
+    if let Some(g) = &o.grid {
+        // what MapLibre's addProjection takes
+        s += &format!(
+            ",\"manby_grid\":{{\"crs\":{},\"definition\":{},\"origin\":[{},{}],\"extentAtZoom0\":{}}}",
+            json_string(&g.crs),
+            json_string(crate::crs::definition(&g.crs).unwrap_or_default()),
+            number(g.left),
+            number(g.top),
+            number(g.size)
+        );
+    }
     s += &format!(",\"vector_layers\":{}}}", m.vector_layers);
     s
 }

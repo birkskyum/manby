@@ -49,8 +49,8 @@ from the same features.
 GeoParquet, GeoPackage or Shapefile, a file in another format that GDAL
 reads, or a table:
 \itemize{
-\item An sf data frame. One in a CRS other than WGS 84 or Web Mercator is
-reprojected to WGS 84 first.
+\item An sf data frame. One in a CRS other than WGS 84, Web Mercator or that of
+\code{tile_grid} is reprojected to WGS 84 first.
 \item A DuckDB table from dplyr, such as \code{dplyr::tbl(con, "roads")} or
 \code{dplyr::tbl(con, dplyr::sql("SELECT ..."))}, which DuckDB writes to a
 temporary Parquet file, so it need not fit in memory.

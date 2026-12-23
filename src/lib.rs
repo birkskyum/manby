@@ -95,6 +95,7 @@ use tippecanoe::mbtiles::{LayermapEntry, Metadata, make_metadata, merge_layermap
 use tippecanoe::options::{P_TILE_COMPRESSION, P_TILE_STATS};
 use tippecanoe::projection::tile2lonlat;
 
+pub use crs::TileGrid;
 pub use error::{Error, Result};
 pub use filter::Filter;
 pub use join::{JoinOptions, JoinSummary, join};
@@ -312,6 +313,8 @@ pub struct MetaInputs {
     /// `--h3`: the hexagons' resolutions and zooms, as JSON, for
     /// `manby serve`'s map.
     pub h3: Option<String>,
+    /// `--tile-grid`
+    pub grid: Option<TileGrid>,
 }
 
 impl MetaInputs {
@@ -333,24 +336,35 @@ impl MetaInputs {
             tile_compression: !o.prevent.get(P_TILE_COMPRESSION),
             tile_format: o.tile_format,
             h3: o.h3.then(|| ingest::h3::Setup::new(o).json()),
+            grid: o.tile_grid.clone(),
         }
     }
 
     /// What the metadata has beyond tippecanoe's: `--h3`'s resolutions and
-    /// zooms, as `manby_h3`.
+    /// zooms, as `manby_h3`, and the tile grid, as GDAL's tiling scheme.
     pub fn extra(&self) -> Vec<(String, String)> {
-        self.h3
-            .iter()
-            .map(|h| (H3_KEY.to_string(), h.clone()))
+        let h3 = self.h3.iter().map(|h| (H3_KEY.to_string(), h.clone()));
+        h3.chain(self.grid.iter().flat_map(TileGrid::metadata))
             .collect()
     }
 
-    /// The tileset's metadata, as tippecanoe makes it.
-    pub fn metadata(&self, name: &str, stats: &tiler::TileStats) -> Metadata {
+    /// The bounds in longitude and latitude, minimums first, the same with
+    /// the antimeridian where that makes them narrower, and the center.
+    fn bounds(&self, stats: &tiler::TileStats) -> ([f64; 4], [f64; 4], (f64, f64)) {
         let maxzoom = stats.maxzoom;
+        let (midx, midy) = (stats.midx, stats.midy);
+
+        if let Some(grid) = &self.grid {
+            let (b, nb) = grid.bounds(self.bbox1);
+            let side = 1i64 << (32 - maxzoom);
+            let mid = |v: u32| v as i64 * side + side / 2;
+            let (lon, lat) = grid
+                .position(mid(midx), mid(midy))
+                .unwrap_or(((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0));
+            return (b, nb, (lon.clamp(b[0], b[2]), lat.clamp(b[1], b[3])));
+        }
 
         // mbtiles-style bounding box and center
-        let (midx, midy) = (stats.midx, stats.midy);
         let (mut minlon, mut maxlat) = tile2lonlat(midx as i64, midy as i64, maxzoom);
         let (mut maxlon, mut minlat) = tile2lonlat(
             midx.wrapping_add(1) as i64,
@@ -378,6 +392,18 @@ impl MetaInputs {
         let (minlon2, maxlat2) = tile2lonlat(nb[0], nb[1], 32);
         let (maxlon2, minlat2) = tile2lonlat(nb[2], nb[3], 32);
 
+        (
+            [minlon, minlat, maxlon, maxlat],
+            [minlon2, minlat2, maxlon2, maxlat2],
+            (midlon, midlat),
+        )
+    }
+
+    /// The tileset's metadata, as tippecanoe makes it.
+    pub fn metadata(&self, name: &str, stats: &tiler::TileStats) -> Metadata {
+        let maxzoom = stats.maxzoom;
+        let (b, nb, (midlon, midlat)) = self.bounds(stats);
+
         let mut merged = merge_layermaps(&[self.layermap.clone(), stats.layermap.clone()]);
         for v in merged.values_mut() {
             v.minzoom = self.minzoom;
@@ -388,14 +414,14 @@ impl MetaInputs {
             name,
             self.minzoom,
             maxzoom,
-            minlat,
-            minlon,
-            maxlat,
-            maxlon,
-            minlat2,
-            minlon2,
-            maxlat2,
-            maxlon2,
+            b[1],
+            b[0],
+            b[3],
+            b[2],
+            nb[1],
+            nb[0],
+            nb[3],
+            nb[2],
             midlat,
             midlon,
             self.attribution.as_deref(),

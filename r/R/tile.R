@@ -7,8 +7,8 @@
 #' GeoParquet, GeoPackage or Shapefile, a file in another format that GDAL
 #' reads, or a table:
 #'
-#' - An sf data frame. One in a CRS other than WGS 84 or Web Mercator is
-#'   reprojected to WGS 84 first.
+#' - An sf data frame. One in a CRS other than WGS 84, Web Mercator or that of
+#'   `tile_grid` is reprojected to WGS 84 first.
 #' - A DuckDB table from dplyr, such as `dplyr::tbl(con, "roads")` or
 #'   `dplyr::tbl(con, dplyr::sql("SELECT ..."))`, which DuckDB writes to a
 #'   temporary Parquet file, so it need not fit in memory.
@@ -101,7 +101,7 @@ tile <- function(data, output, ..., layer = NULL, force = TRUE, h3_sql = NULL, q
         source <- sub("\\.(osm\\.[a-z0-9]+|[a-z]+\\.zip|[^.]*)$", "", source, ignore.case = TRUE)
         write_gdal(path, name, file.path(dir, if (nzchar(source)) source else stem))
       } else {
-        write_table(d, file.path(dir, stem))
+        write_table(d, file.path(dir, stem), dots$tile_grid)
       }
     }
     read[[i]] <- list(name = name, data = d, file = file)
@@ -405,9 +405,9 @@ json_string <- function(x) {
 }
 
 #' Writes a table for manby to read, as `base` with an extension, and gives
-#' the file's name.
+#' the file's name. `grid` is the `tile_grid` option.
 #' @noRd
-write_table <- function(d, base) {
+write_table <- function(d, base, grid = NULL) {
   if (inherits(d, "tbl_lazy")) {
     con <- dbplyr::remote_con(d)
     if (!inherits(con, "duckdb_connection")) {
@@ -425,13 +425,13 @@ write_table <- function(d, base) {
     return(file)
   }
   file <- paste0(base, ".arrows")
-  nanoarrow::write_nanoarrow(arrow_stream(d), file)
+  nanoarrow::write_nanoarrow(arrow_stream(d, grid), file)
   file
 }
 
-arrow_stream <- function(d) {
+arrow_stream <- function(d, grid = NULL) {
   if (inherits(d, "sf") || (is.data.frame(d) && any(vapply(d, inherits, NA, "sfc")))) {
-    return(sf_stream(d))
+    return(sf_stream(d, grid))
   }
   if (is.data.frame(d)) {
     return(frame_stream(d))
@@ -450,14 +450,15 @@ arrow_stream <- function(d) {
 }
 
 #' An sf data frame as a stream with its geometry in well-known binary, which
-#' its GeoParquet metadata names, in WGS 84 or Web Mercator.
+#' its GeoParquet metadata names, in WGS 84, Web Mercator or the CRS of `grid`.
 #' @noRd
-sf_stream <- function(x) {
+sf_stream <- function(x, grid = NULL) {
   if (!inherits(x, "sf")) {
     x <- sf::st_as_sf(x)
   }
   crs <- sf::st_crs(x)
-  if (!is.na(crs) && !isTRUE(crs$epsg %in% c(4326, 3857))) {
+  own <- if (length(grid)) sub("^.*:", "", trimws(sub(",.*", "", grid[1])))
+  if (!is.na(crs) && !isTRUE(as.character(crs$epsg) %in% c("4326", "3857", own))) {
     x <- sf::st_transform(x, 4326)
     crs <- sf::st_crs(4326)
   }
@@ -468,8 +469,8 @@ sf_stream <- function(x) {
   df[[name]] <- unclass(sf::st_as_binary(geometry))
   crs <- if (is.na(crs)) {
     ",\"crs\":null"
-  } else if (isTRUE(crs$epsg == 3857)) {
-    ",\"crs\":\"EPSG:3857\""
+  } else if (!isTRUE(crs$epsg == 4326)) {
+    paste0(",\"crs\":\"EPSG:", crs$epsg, "\"")
   } else {
     "" # OGC:CRS84
   }

@@ -417,6 +417,10 @@ impl Record {
                 .and_then(|f| crate::mlt::TileFormat::parse(&f))
                 .ok_or_else(|| bad("tile_format"))?,
             h3: opt_string("h3"),
+            grid: opt_string("tile_grid")
+                .map(|g| g.parse())
+                .transpose()
+                .map_err(|_| bad("tile_grid"))?,
         };
         let array = |k: &str| {
             r.hash_get(k)
@@ -970,6 +974,10 @@ fn meta_json(m: &crate::MetaInputs) -> String {
     if let Some(h3) = &m.h3 {
         s.push_str(",\"h3\":");
         string(&mut s, h3);
+    }
+    if let Some(grid) = &m.grid {
+        s.push_str(",\"tile_grid\":");
+        string(&mut s, &grid.to_string());
     }
 
     s

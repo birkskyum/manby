@@ -15,6 +15,7 @@
   #panel h1 { font-size: 14px; margin: 0 0 6px; }
   #panel select { width: 100%; margin-bottom: 6px; }
   #panel label { display: flex; align-items: center; gap: 6px; margin: 3px 0; cursor: pointer; }
+  #panel label[hidden] { display: none; }
   #panel .swatch { width: 12px; height: 12px; border-radius: 2px; flex: none; }
   #panel .muted { color: #777; }
   #panel .h3 { margin: 2px 0 6px 18px; }
@@ -38,7 +39,7 @@
   <div id="error"></div>
   <div id="layers"></div>
   <hr>
-  <label><input type="checkbox" id="basemap" checked> Basemap</label>
+  <label id="basemap-label"><input type="checkbox" id="basemap" checked> Basemap</label>
   <label><input type="checkbox" id="boundaries"> Tile boundaries</label>
   <div class="muted" id="zoom"></div>
 </div>
@@ -47,6 +48,8 @@ import * as maplibregl from 'https://unpkg.com/maplibre-gl@6.15.0/dist/maplibre-
 
 const COLORS = ['#e6194b', '#3c8c3c', '#4363d8', '#f58231', '#911eb4', '#2ab7ca', '#d81b9a', '#469990', '#9a6324', '#800000'];
 const BASEMAP = 'https://tiles.openfreemap.org/styles/positron';
+// for the CRS of a tileset made with --tile-grid
+const PROJ4 = 'https://unpkg.com/proj4@2.23.0/dist/proj4.js';
 const BLANK = { version: 8, sources: {}, layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#f4f4f2' } }] };
 const POLYGON = ['match', ['geometry-type'], ['Polygon', 'MultiPolygon'], true, false];
 const LINE = ['match', ['geometry-type'], ['LineString', 'MultiLineString', 'Polygon', 'MultiPolygon'], true, false];
@@ -67,6 +70,8 @@ let current = null;   // the tileset shown
 let tilejson = null;  // its TileJSON
 let hidden = new Set();
 let styleReady = false;  // set on style.load, as isStyleLoaded() waits for the basemap's tiles too
+let projection = null;  // the registered projection of its --tile-grid, if it has one
+const projections = new Map();  // and the grids registered so far
 let fitted = !!startHash;  // a position in the address wins over the tileset's bounds
 let colorBy = {};  // each --h3 layer's field to color by
 let scales = {};   // and the colors it has, as JSON, to set them only when they change
@@ -221,6 +226,40 @@ function updateScales() {
   }
 }
 
+// Registers the CRS and the grid of a tileset made with --tile-grid, which
+// its tiles can only be shown in, and gives the projection's name.
+async function projectionOf(grid) {
+  if (!grid) return null;
+  const key = JSON.stringify(grid);
+  if (!projections.has(key)) {
+    if (!window.proj4) {
+      await new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = PROJ4;
+        s.onload = resolve;
+        s.onerror = () => reject(new Error(`${PROJ4} did not load, which the map needs for ${grid.crs}`));
+        document.head.append(s);
+      });
+    }
+    const name = `manby:${projections.size}`;
+    maplibregl.addProjection({
+      name,
+      projection: window.proj4('+proj=longlat +datum=WGS84 +no_defs', grid.definition),
+      tileMatrixSet: { origin: grid.origin, extentAtZoom0: grid.extentAtZoom0 },
+    });
+    projections.set(key, name);
+  }
+  return projections.get(key);
+}
+
+// The basemap is in Web Mercator, so a tileset on another grid has none.
+function setStyle() {
+  styleReady = false;
+  $('basemap-label').hidden = !!projection;
+  if (projection) map.setStyle({ ...BLANK, projection: { type: projection } }, { diff: false });
+  else map.setStyle($('basemap').checked ? BASEMAP : BLANK, { diff: false });
+}
+
 function addTileset() {
   if (!current || !tilejson) return;
   const source = 'manby';
@@ -295,11 +334,29 @@ async function load(t) {
   current = t;
   $('error').textContent = t.error || '';
   if (t.error) return;
-  tilejson = await (await fetch(t.tilejson, { cache: 'no-store' })).json();
+  const next = await (await fetch(t.tilejson, { cache: 'no-store' })).json();
+  let name;
+  try {
+    name = await projectionOf(next.manby_grid);
+  } catch (e) {
+    $('error').textContent = e.message;
+    return;
+  }
+  const switched = name !== projection;
+  tilejson = next;
+  projection = name;
   $('title').textContent = tilejson.name || t.name;
   document.title = `${tilejson.name || t.name} - manby serve`;
   showLayers();
+  if (switched) {
+    setStyle();
+    return;
+  }
   if (styleReady) addTileset();
+  fit();
+}
+
+function fit() {
   if (!fitted && tilejson.bounds) {
     map.fitBounds([[tilejson.bounds[0], tilejson.bounds[1]], [tilejson.bounds[2], tilejson.bounds[3]]], { padding: 30, animate: false });
   }
@@ -331,14 +388,13 @@ $('tilesets').addEventListener('change', e => {
   history.replaceState(null, '', `?tileset=${encodeURIComponent(e.target.value)}`);
   load(tilesets.find(t => t.name === e.target.value));
 });
-$('basemap').addEventListener('change', e => {
-  styleReady = false;
-  map.setStyle(e.target.checked ? BASEMAP : BLANK);
-});
+$('basemap').addEventListener('change', setStyle);
 $('boundaries').addEventListener('change', e => { map.showTileBoundaries = e.target.checked; });
 map.on('style.load', () => {
   styleReady = true;
   addTileset();
+  // in the projection that the style has now
+  if (tilejson) fit();
 });
 map.on('idle', scheduleScales);
 map.on('moveend', scheduleScales);

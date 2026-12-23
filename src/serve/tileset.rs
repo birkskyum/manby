@@ -15,6 +15,8 @@ use tippecanoe::jsonpull::{JsonPull, JsonRef, JsonType};
 use tippecanoe::platform::FileAt;
 use tippecanoe::pmtiles::{self, EntryV3, HeaderV3};
 
+use crate::TileGrid;
+
 /// PMTiles' tile type for MapLibre Tiles.
 const TILETYPE_MLT: u8 = 0x6;
 
@@ -100,6 +102,9 @@ pub struct Opened {
     pub(crate) shard: Option<String>,
     /// `--h3`'s resolutions and zooms, as JSON, for the TileJSON.
     pub(crate) h3: Option<String>,
+    /// The grid that the tiles are cut on (`--tile-grid`), if not Web
+    /// Mercator's.
+    pub grid: Option<TileGrid>,
     reader: Reader,
 }
 
@@ -210,6 +215,7 @@ impl Opened {
                     meta,
                     shard: get(crate::shard::KEY),
                     h3: get(crate::H3_KEY).and_then(|h| object(&h)),
+                    grid: TileGrid::from_metadata(get).ok().flatten(),
                     reader: Reader::Pmtiles {
                         file,
                         header,
@@ -241,6 +247,9 @@ impl Opened {
                     meta: pairs_meta(&pairs),
                     shard: pairs.remove(crate::shard::KEY),
                     h3: pairs.get(crate::H3_KEY).and_then(|h| object(h)),
+                    grid: TileGrid::from_metadata(|k| pairs.get(k).cloned())
+                        .ok()
+                        .flatten(),
                     reader: Reader::Mbtiles(Mutex::new(db)),
                 })
             }
@@ -263,6 +272,9 @@ impl Opened {
                     meta: pairs_meta(&pairs),
                     shard: pairs.remove(crate::shard::KEY),
                     h3: pairs.get(crate::H3_KEY).and_then(|h| object(h)),
+                    grid: TileGrid::from_metadata(|k| pairs.get(k).cloned())
+                        .ok()
+                        .flatten(),
                     reader: Reader::Dir(path.to_path_buf()),
                 })
             }

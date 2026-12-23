@@ -19,13 +19,15 @@ use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
 use rusqlite::{Connection, OpenFlags, ffi};
-use tippecanoe::errors::{EXIT_FAILURE, EXIT_JSON, EXIT_MEMORY, EXIT_OPEN, EXIT_READ, EXIT_SQLITE};
+use tippecanoe::errors::{
+    EXIT_ARGS, EXIT_FAILURE, EXIT_JSON, EXIT_MEMORY, EXIT_OPEN, EXIT_READ, EXIT_SQLITE,
+};
 use tippecanoe::jsonpull::{JsonPull, JsonType};
 use tippecanoe::platform::FileAt;
 use tippecanoe::pmtiles::{self, EntryV3, HeaderV3};
 
 use crate::mlt::TileFormat;
-use crate::{Error, Result};
+use crate::{Error, Result, TileGrid};
 
 /// File extension of a tile in a directory tileset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +121,8 @@ pub struct Source {
     pub tile_format: TileFormat,
     /// The tileset says tippecanoe or tile-join made it (see `key.rs`).
     pub tippecanoe_made: bool,
+    /// The grid that its tiles are cut on (`--tile-grid`).
+    pub grid: Option<TileGrid>,
     /// PMTiles: the archive, for reading tiles, and its mapping, for directories.
     file: Option<File>,
     map: Option<Mmap>,
@@ -307,7 +311,10 @@ impl Source {
             std::fs::metadata(fname).is_ok_and(|st| tippecanoe::platform::mode_is_dir(&st));
         if is_dir {
             let tiles = enumerate_dirtiles(fname, minzoom, maxzoom)?;
-            let (generator, format_meta) = dir_meta(fname);
+            let meta = dir_meta(fname);
+            let generator = meta.as_ref().and_then(|o| json_string(o, "generator"));
+            let format_meta = meta.as_ref().and_then(|o| json_string(o, "format"));
+            let grid = grid(fname, |k| meta.as_ref().and_then(|o| json_text(o, k)))?;
             let tile_format = if format_meta.as_deref() == Some("mlt")
                 || tiles
                     .iter()
@@ -323,6 +330,7 @@ impl Source {
                 tile_format,
                 tippecanoe_made: tile_format == TileFormat::Mvt
                     && tippecanoe_generator(generator.as_deref()),
+                grid,
                 file: None,
                 map: None,
                 db: None,
@@ -371,6 +379,7 @@ impl Source {
         let meta = pmtiles_metadata(&map, &header).ok();
         let generator = meta.as_ref().and_then(|o| json_string(o, "generator"));
         let format_meta = meta.as_ref().and_then(|o| json_string(o, "format"));
+        let grid = grid(fname, |k| meta.as_ref().and_then(|o| json_text(o, k)))?;
         let tile_format = if header.tile_type == crate::sink::pmtiles::TILETYPE_MLT
             || format_meta.as_deref() == Some("mlt")
         {
@@ -384,6 +393,7 @@ impl Source {
             tile_format,
             tippecanoe_made: tile_format == TileFormat::Mvt
                 && tippecanoe_generator(generator.as_deref()),
+            grid,
             file: Some(file),
             map: Some(map),
             db: None,
@@ -403,6 +413,11 @@ impl Source {
             .map(|g| String::from_utf8_lossy(&g).into_owned());
         let format_meta = metadata_text(&db, c"SELECT value from metadata where name = 'format'")
             .map(|f| String::from_utf8_lossy(&f).into_owned());
+        let grid = grid(fname, |k| {
+            let sql = format!("SELECT value from metadata where name = '{}'", k);
+            let value = metadata_text(&db, &std::ffi::CString::new(sql).ok()?)?;
+            Some(String::from_utf8_lossy(&value).into_owned())
+        })?;
         let tile_format = if format_meta.as_deref() == Some("mlt") {
             TileFormat::Mlt
         } else {
@@ -431,6 +446,7 @@ impl Source {
             tile_format,
             tippecanoe_made: tile_format == TileFormat::Mvt
                 && tippecanoe_generator(generator.as_deref()),
+            grid,
             file: None,
             map: None,
             db: Some(Mutex::new(db)),
@@ -708,15 +724,25 @@ fn tippecanoe_generator(generator: Option<&str>) -> bool {
     program == "tippecanoe" || program == "tile-join"
 }
 
-fn dir_meta(fname: &str) -> (Option<String>, Option<String>) {
-    let Ok(f) = File::open(format!("{}/metadata.json", fname)) else {
-        return (None, None);
-    };
-    let mut jp = JsonPull::begin_file(Box::new(std::io::BufReader::new(f)));
-    let Some(o) = jp.read_tree() else {
-        return (None, None);
-    };
-    (json_string(&o, "generator"), json_string(&o, "format"))
+/// The grid that a tileset's metadata names.
+fn grid(fname: &str, get: impl Fn(&str) -> Option<String>) -> Result<Option<TileGrid>> {
+    TileGrid::from_metadata(get).map_err(|e| Error::new(EXIT_ARGS, format!("{}: {}", fname, e)))
+}
+
+fn dir_meta(fname: &str) -> Option<tippecanoe::jsonpull::JsonTree> {
+    let f = File::open(format!("{}/metadata.json", fname)).ok()?;
+    JsonPull::begin_file(Box::new(std::io::BufReader::new(f))).read_tree()
+}
+
+/// A string, or a number as text, which GDAL writes a grid's numbers as.
+fn json_text(o: &tippecanoe::jsonpull::JsonTree, key: &str) -> Option<String> {
+    if o.root().type_() == JsonType::Hash
+        && let Some(v) = o.root().hash_get(key)
+        && v.type_() == JsonType::Number
+    {
+        return Some(v.stringify());
+    }
+    json_string(o, key)
 }
 
 fn json_string(o: &tippecanoe::jsonpull::JsonTree, key: &str) -> Option<String> {

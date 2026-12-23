@@ -11,6 +11,10 @@ use std::sync::{Arc, OnceLock};
 use proj4rs::proj::Proj;
 use tippecanoe::projection::PROJECTIONS;
 
+pub mod grid;
+
+pub use grid::{TileGrid, ToGrid};
+
 static DEFINITIONS: &[u8] = include_bytes!("definitions.txt.gz");
 
 fn table() -> &'static HashMap<String, String> {
@@ -57,56 +61,89 @@ pub fn definition(name: &str) -> Option<&'static str> {
     table().get(&normalize(name)?).map(String::as_str)
 }
 
+/// The way from one CRS to another, with angles in degrees.
+#[derive(Debug)]
+pub struct Transform {
+    from: Proj,
+    to: Proj,
+    from_degrees: bool,
+    to_degrees: bool,
+}
+
+impl Transform {
+    pub fn new(from: &str, to: &str) -> Result<Transform, String> {
+        let proj = |code: &str| {
+            let def = definition(code)
+                .ok_or_else(|| format!("{} is not a CRS that manby knows", code))?;
+            Proj::from_proj_string(def).map_err(|e| format!("{}: {}", code, e))
+        };
+        let (from, to) = (proj(from)?, proj(to)?);
+        Ok(Transform {
+            from_degrees: from.is_latlong(),
+            to_degrees: to.is_latlong(),
+            from,
+            to,
+        })
+    }
+
+    /// The position in the other CRS, or NaNs where that has none for it.
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        let mut p = if self.from_degrees {
+            (x.to_radians(), y.to_radians())
+        } else {
+            (x, y)
+        };
+        match proj4rs::transform::transform(&self.from, &self.to, &mut p) {
+            Ok(()) if self.to_degrees => (p.0.to_degrees(), p.1.to_degrees()),
+            Ok(()) => p,
+            Err(_) => (f64::NAN, f64::NAN),
+        }
+    }
+}
+
 /// The way from a CRS to longitude and latitude on WGS 84.
 #[derive(Debug)]
 pub struct Reprojection {
     pub code: String,
-    from: Proj,
-    to: Proj,
-    degrees: bool,
+    transform: Transform,
 }
 
 impl Reprojection {
     pub fn new(name: &str) -> Result<Reprojection, String> {
         let code = normalize(name)
             .ok_or_else(|| format!("{} is not a CRS code such as EPSG:25832", name))?;
-        let def =
-            definition(&code).ok_or_else(|| format!("{} is not a CRS that manby knows", code))?;
-        let from = Proj::from_proj_string(def).map_err(|e| format!("{}: {}", code, e))?;
-        let to = Proj::from_proj_string("+proj=longlat +datum=WGS84 +no_defs")
-            .map_err(|e| e.to_string())?;
-        Ok(Reprojection {
-            code,
-            degrees: from.is_latlong(),
-            from,
-            to,
-        })
+        let transform = Transform::new(&code, "EPSG:4326")?;
+        Ok(Reprojection { code, transform })
     }
 
     /// The longitude and latitude of a point, or NaNs where the CRS has
     /// none for it.
     pub fn lonlat(&self, x: f64, y: f64) -> (f64, f64) {
-        let mut p = if self.degrees {
-            (x.to_radians(), y.to_radians())
-        } else {
-            (x, y)
-        };
-        match proj4rs::transform::transform(&self.from, &self.to, &mut p) {
-            Ok(()) => (p.0.to_degrees(), p.1.to_degrees()),
-            Err(_) => (f64::NAN, f64::NAN),
-        }
+        self.transform.apply(x, y)
     }
 }
 
-/// How a reader makes its coordinates tippecanoe's world coordinates: one of
-/// tippecanoe's projections, or a CRS made longitude and latitude first.
+/// How a reader makes its coordinates world coordinates: one of tippecanoe's
+/// projections, a CRS made longitude and latitude first, or with
+/// `--tile-grid` a CRS made the grid's.
 #[derive(Clone, Debug)]
 pub enum Project {
     Tippecanoe(fn(f64, f64, i32) -> (i64, i64)),
     Crs(Arc<Reprojection>),
+    Grid(Arc<ToGrid>),
 }
 
 impl Project {
+    /// From the CRS of a code such as `EPSG:25832`, to `grid` if there is one.
+    pub fn from_crs(code: &str, grid: Option<&TileGrid>) -> Result<Project, String> {
+        Ok(match (grid, normalize(code).as_deref()) {
+            (Some(grid), _) => Project::Grid(Arc::new(ToGrid::new(code, grid)?)),
+            (None, Some("EPSG:4326")) => Project::Tippecanoe(PROJECTIONS[0].project),
+            (None, Some("EPSG:3857")) => Project::Tippecanoe(PROJECTIONS[1].project),
+            (None, _) => Project::Crs(Arc::new(Reprojection::new(code)?)),
+        })
+    }
+
     #[inline]
     pub fn world(&self, x: f64, y: f64, zoom: i32) -> (i64, i64) {
         match self {
@@ -115,6 +152,7 @@ impl Project {
                 let (lon, lat) = r.lonlat(x, y);
                 (PROJECTIONS[0].project)(lon, lat, zoom)
             }
+            Project::Grid(g) => g.world(x, y, zoom),
         }
     }
 }

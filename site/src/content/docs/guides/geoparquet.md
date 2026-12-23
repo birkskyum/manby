@@ -14,7 +14,7 @@ Arrow IPC files and streams, `.arrow`, `.arrows` and `.feather`, read the same w
 For local GeoParquet files with a stable integer ID column, [incremental builds](../updates/#geoparquet) let you send just the changed rows on subsequent builds.
 
 - **Geometry.** The column that the GeoParquet metadata names, or the first with a GeoArrow type, or a column named `geometry` in well-known binary. Rows without a geometry are left out.
-- **Coordinates.** Reprojected automatically from the CRS that the GeoParquet or GeoArrow metadata names: longitude and latitude, Web Mercator, or any of the 9,508 EPSG and ESRI codes of [crs-defs](https://github.com/birkskyum/crs-defs), within centimeters of PROJ. Without CRS metadata, `-s` names it.
+- **Coordinates.** Reprojected automatically from the CRS that the GeoParquet or GeoArrow metadata names: longitude and latitude, Web Mercator, or any of the 9,508 EPSG and ESRI codes of [crs-defs](https://github.com/birkskyum/crs-defs), within centimeters of PROJ. Without CRS metadata, `-s` names it. With [`--tile-grid`](../tile-grids/), data that is already in the grid's CRS isn't reprojected at all.
 - **Attributes.** Each field of a struct becomes an attribute of its own, such as `names.primary`, and lists and maps become JSON text, as GDAL makes them. Dates and times become ISO 8601 text, with a `Z` for UTC where they have a zone. Binary columns are left out.
 
 ## In object storage and on the web

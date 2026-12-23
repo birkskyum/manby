@@ -155,6 +155,9 @@ pub struct Options {
     /// which crs-defs defines: the input's coordinates are made longitude
     /// and latitude first.
     pub source_crs: Option<String>,
+    /// `--tile-grid`: the grid that tiles are cut on, instead of Web
+    /// Mercator's.
+    pub tile_grid: Option<crate::crs::TileGrid>,
     /// `--h3`: below `--h3-base-zoom`, each layer's points binned into H3
     /// hexagons in a layer of their own; `--h3-categories` counts the
     /// values of an attribute in each.
@@ -367,6 +370,7 @@ impl Default for Options {
             read_parallel: false,
             projection: 0,
             source_crs: None,
+            tile_grid: None,
             h3: false,
             supercluster: false,
             supercluster_radius: 50.0,
@@ -474,16 +478,27 @@ fn parse_size(s: &str) -> Option<u64> {
     (bytes.is_finite() && bytes <= u64::MAX as f64).then_some(bytes as u64)
 }
 
+/// The error for a box that the tile grid's CRS doesn't cover.
+fn off_grid(argv0: &str, option: &str, grid: &crate::crs::ToGrid) -> Error {
+    Error::new(
+        EXIT_ARGS,
+        format!(
+            "{}: {} reaches beyond what {} covers",
+            argv0,
+            option,
+            grid.crs()
+        ),
+    )
+}
+
 impl Options {
     /// How the input's coordinates become world coordinates (`-s`).
     #[doc(hidden)]
     pub fn project(&self) -> crate::crs::Project {
-        match &self.source_crs {
-            Some(code) => crate::crs::Project::Crs(std::sync::Arc::new(
-                crate::crs::Reprojection::new(code).expect("a CRS checked when parsed"),
-            )),
-            None => crate::crs::Project::Tippecanoe(PROJECTIONS[self.projection].project),
-        }
+        let own = PROJECTIONS[self.projection].name;
+        let code = self.source_crs.as_deref().unwrap_or(own);
+        crate::crs::Project::from_crs(code, self.tile_grid.as_ref())
+            .expect("a CRS checked when parsed")
     }
 
     /// The name of the input's CRS that a GeoJSON file's `crs` is expected
@@ -555,6 +570,44 @@ impl Options {
         self.h3_base_zoom
             .unwrap_or(self.maxzoom - 2)
             .clamp(self.minzoom, self.maxzoom.max(self.minzoom))
+    }
+
+    /// What `--tile-grid` needs of the other options.
+    fn check_tile_grid(&self) -> crate::Result<()> {
+        let argv0 = &self.program;
+        let Some(grid) = &self.tile_grid else {
+            return Ok(());
+        };
+        if let Err(e) = grid.check() {
+            return Err(Error::new(
+                EXIT_ARGS,
+                format!("{}: --tile-grid {}", argv0, e),
+            ));
+        }
+        // These work in longitudes and latitudes of Web Mercator tiles.
+        for (given, what) in [
+            (self.h3, "--h3"),
+            (self.filters(), "-C or -c"),
+            (
+                self.additional.get(A_DETECT_WRAPAROUND),
+                "--detect-longitude-wraparound",
+            ),
+        ] {
+            if given {
+                return Err(Error::new(
+                    EXIT_ARGS,
+                    format!("{}: --tile-grid does not work with {}", argv0, what),
+                ));
+            }
+        }
+        if let Some(b) = self.bbox {
+            let g = crate::crs::ToGrid::new("EPSG:4326", grid)
+                .map_err(|e| Error::new(EXIT_ARGS, format!("{}: --tile-grid {}", argv0, e)))?;
+            if g.around(b).is_none() {
+                return Err(off_grid(argv0, "--bbox", &g));
+            }
+        }
+        Ok(())
     }
 
     /// What `--h3` needs of the other options.
@@ -690,8 +743,15 @@ impl Options {
         // Wait until here to project the bounding box, so that the behavior is
         // the same no matter what order the projection and bounding box are
         // specified in
+        self.check_tile_grid()?;
         let project = self.project();
         for c in self.clip_bboxes.iter_mut() {
+            if let crate::crs::Project::Grid(g) = &project {
+                [c.minx, c.miny, c.maxx, c.maxy] = g
+                    .around([c.lon1, c.lat1, c.lon2, c.lat2])
+                    .ok_or_else(|| off_grid(&argv0, "--clip-bounding-box", g))?;
+                continue;
+            }
             (c.minx, c.maxy) = project.world(c.lon1, c.lat1, 32);
             (c.maxx, c.miny) = project.world(c.lon2, c.lat2, 32);
         }
@@ -1487,6 +1547,7 @@ fn long_options_orig() -> Vec<LongOption> {
         opt("tile-format", REQ, b'~'),
         opt("mlt-profile", REQ, b'~'),
         opt("bbox", REQ, b'~'),
+        opt("tile-grid", REQ, b'~'),
         opt("h3", NO, b'~'),
         opt("h3-base-zoom", REQ, b'~'),
         opt("supercluster", NO, b'~'),
@@ -1952,6 +2013,12 @@ pub fn parse_args(argv: &[String]) -> crate::Result<Options> {
                                 "{}: --bbox must be minlon,minlat,maxlon,maxlat, with the minimums below the maximums, not {}",
                                 argv0, arg
                             ));
+                        }
+                    },
+                    "tile-grid" => match arg.parse() {
+                        Ok(g) => o.tile_grid = Some(g),
+                        Err(e) => {
+                            return err_args(format!("{}: --tile-grid {}", argv0, e));
                         }
                     },
                     "mlt-profile" => match crate::mlt::MltProfile::parse(arg) {

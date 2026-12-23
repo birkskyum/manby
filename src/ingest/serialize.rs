@@ -11,8 +11,8 @@ use tippecanoe::clip::{
 };
 use tippecanoe::errors::EXIT_JSON;
 use tippecanoe::geometry::{
-    Draw, DrawVec, VT_LINE, VT_LINETO, VT_MOVETO, VT_POINT, VT_POLYGON, center_of_mass_mp,
-    polygon_to_anchor,
+    ClipBbox, Draw, DrawVec, VT_LINE, VT_LINETO, VT_MOVETO, VT_POINT, VT_POLYGON,
+    center_of_mass_mp, polygon_to_anchor,
 };
 use tippecanoe::milo::dtoa_milo;
 use tippecanoe::mvt::{MVT_DOUBLE, MVT_NULL, MVT_STRING};
@@ -21,6 +21,7 @@ use tippecanoe::projection::{encode_hilbert, encode_quadkey, encode_vertex};
 use tippecanoe::serial::{SerialVal, Vertex, coerce_value};
 
 use super::chunk::{Chunk, MessageKind};
+use crate::crs::grid::keep_placed;
 use crate::options::Options;
 use crate::store::{Attr, Feature};
 
@@ -235,6 +236,20 @@ pub fn serialize_feature(
     }
     let mut sf_bbox: [i64; 4] = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
 
+    if let Some(grid) = &o.tile_grid
+        && keep_placed(&mut sf.geometry, sf.t as i32)
+        && chunk.first("no place")
+    {
+        chunk.message(
+            MessageKind::Once("no place"),
+            None,
+            format!(
+                "Warning: {} has no place for some of the input's positions, which are left out",
+                grid.crs
+            ),
+        );
+    }
+
     for g in &sf.geometry {
         if g.op == VT_MOVETO || g.op == VT_LINETO {
             // standard -180 to 180 world plane
@@ -316,7 +331,17 @@ pub fn serialize_feature(
         );
     }
 
-    for c in &o.clip_bboxes {
+    // A tile grid has nothing past its edges, and doesn't go around the world.
+    let square = ClipBbox {
+        maxx: 1 << 32,
+        maxy: 1 << 32,
+        ..Default::default()
+    };
+    let past_edges = o.tile_grid.is_some()
+        && (sf_bbox[..2].iter().any(|&v| v < 0) || sf_bbox[2..].iter().any(|&v| v > 1 << 32));
+    let square = past_edges.then_some(&square);
+
+    for c in square.into_iter().chain(&o.clip_bboxes) {
         let (x1, y1, x2, y2) = (
             cfg.SHIFT_RIGHT(c.minx),
             cfg.SHIFT_RIGHT(c.miny),
@@ -730,6 +755,9 @@ pub fn serialize_feature(
     fb[1] = fb[1].min(sf_bbox[1]);
     fb[2] = fb[2].max(sf_bbox[2]);
     fb[3] = fb[3].max(sf_bbox[3]);
+    if o.tile_grid.is_some() {
+        chunk.file_bbox1 = *fb;
+    }
 
     if generate_id {
         chunk.generate_ids.push(chunk.features.len() as u32);

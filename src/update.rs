@@ -68,6 +68,7 @@ fn safe(arg: &str) -> bool {
                     | "--tile-format"
                     | "--mlt-profile"
                     | "--compression"
+                    | "--tile-grid"
                     | "--extend-zooms-if-still-dropping-maximum"
             );
     }

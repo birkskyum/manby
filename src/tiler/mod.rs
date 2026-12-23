@@ -122,6 +122,9 @@ pub struct TileOptions {
     pub order_by: Vec<OrderField>,
     /// Whether any `--clip-bounding-box` was given.
     pub clipbboxes: bool,
+    /// Whether what goes past the world's left edge comes back at its right,
+    /// which a tile grid's doesn't.
+    pub wraps: bool,
     pub extra_detail: i32,
     pub attribute_accum: HashMap<String, AttributeOp>,
     /// `--cluster-categories`: keys starting `kind:`, which are summed.
@@ -215,6 +218,7 @@ impl Default for TileOptions {
             preserve_multiplier_density_threshold: 0,
             order_by: Vec::new(),
             clipbboxes: false,
+            wraps: true,
             extra_detail: -1,
             attribute_accum: HashMap::new(),
             category_prefix: None,
@@ -298,6 +302,7 @@ impl TileOptions {
             preserve_multiplier_density_threshold: o.preserve_multiplier_density_threshold,
             order_by: o.order_by.clone(),
             clipbboxes: !o.clip_bboxes.is_empty(),
+            wraps: o.tile_grid.is_none(),
             extra_detail: o.extra_detail,
             attribute_accum: o.attribute_accum.clone(),
             category_prefix: o

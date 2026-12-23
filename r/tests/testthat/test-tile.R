@@ -58,6 +58,20 @@ test_that("an sf data frame makes tippecanoe's tiles", {
   expect_identical(t$data, reference$data)
 })
 
+test_that("an sf data frame in the CRS of tile_grid is left as it is", {
+  xy <- sf::st_coordinates(points)
+  near <- points[xy[, 1] > 6 & xy[, 1] < 10 & xy[, 2] > 46 & xy[, 2] < 47.5, ]
+  lv95 <- sf::st_transform(near, 2056)
+  file <- file.path(dir, "lv95.fgb")
+  sf::st_write(lv95, file, layer_options = "SPATIAL_INDEX=NO", quiet = TRUE)
+  made <- lapply(list(sf = lv95, fgb = file), function(data) {
+    out <- tempfile(tmpdir = dir, fileext = ".pmtiles")
+    tile(data, out, layer = "points", maximum_zoom = 14, tile_grid = "EPSG:2056,2419995.75,1350004.29,1024000")
+    tiles(out)$data
+  })
+  expect_identical(made$sf, made$fgb)
+})
+
 test_that("a data frame with well-known binary makes the same tiles", {
   expect_identical(make(wkb, "wkb")$data, reference$data)
   expect_identical(make(nanoarrow::as_nanoarrow_array_stream(wkb), "nanoarrow")$data, reference$data)

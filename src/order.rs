@@ -292,6 +292,8 @@ fn order1(
     let area_sum = store.area_sum;
 
     if o.guess_maxzoom {
+        // the distances in the notes are Web Mercator's, or a tile grid's
+        let ground = o.tile_grid.as_ref().map_or(1.0, |g| g.ground());
         let mut mean: f64 = 0.0;
         let mut count: usize = 0;
         let mut m2: f64 = 0.0;
@@ -347,6 +349,7 @@ fn order1(
             if maxzoom < 0 {
                 maxzoom = 0;
             }
+            let (dist_ft, nearby_ft) = (dist_ft * ground, nearby_ft * ground);
             out.note(format!(
                 "Choosing a maxzoom of -z{} for features typically {} feet ({} meters) apart, ",
                 maxzoom,
@@ -413,11 +416,12 @@ fn order1(
                 as i32;
 
             if mz > maxzoom || count == 0 {
+                let dist_ft = (dist_sum / dist_count as f64).exp() * ground;
                 out.note(format!(
                     "Choosing a maxzoom of -z{} for resolution of about {} feet ({} meters) within features\n",
                     mz,
-                    (dist_sum / dist_count as f64).exp() as i32,
-                    ((dist_sum / dist_count as f64).exp() / 3.28084) as i32
+                    dist_ft as i32,
+                    (dist_ft / 3.28084) as i32
                 ));
                 maxzoom = mz;
             }

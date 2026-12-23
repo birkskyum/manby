@@ -8,18 +8,25 @@
 use std::fmt;
 use std::str::FromStr;
 
+use tippecanoe::geometry::{Draw, DrawVec, VT_LINETO, VT_MOVETO, VT_POINT, VT_POLYGON};
+
 use super::{Transform, normalize};
 
 /// The world's side in world coordinates.
 const WORLD: f64 = 4294967296.0;
 
-/// Where a position that the grid's CRS has no place for goes: far enough
-/// off the square that it is clipped away.
-const NOWHERE: (i64, i64) = (8 << 32, 8 << 32);
-
 /// The farthest off the square that a position is kept, for the clipping to
 /// have room to compute in.
 const FAR: f64 = 256.0 * WORLD;
+
+/// What a position that the grid's CRS has no place for becomes, which
+/// [`keep_placed`] takes out.
+const NOWHERE: (i64, i64) = (1 << 48, 1 << 48);
+
+/// Whether a position has a place in the grid's CRS.
+pub fn placed(d: &Draw) -> bool {
+    (d.x, d.y) != NOWHERE
+}
 
 /// A grid of tiles over a CRS (`--tile-grid`): tile 0/0/0 is a square, and
 /// each zoom level splits each tile into four. The text form is GDAL's
@@ -66,10 +73,7 @@ impl FromStr for TileGrid {
             top: number("top edge", top)?,
             size: number("size", size)?,
         };
-        if grid.size <= 0.0 {
-            return Err(format!("has size {}, which must be above 0", size));
-        }
-        Transform::new(LONLAT, &grid.crs)?;
+        grid.check()?;
         Ok(grid)
     }
 }
@@ -91,6 +95,14 @@ const KEYS: [&str; 4] = [
 ];
 
 impl TileGrid {
+    /// What a grid needs that was not parsed.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if !(self.size > 0.0 && self.size.is_finite()) {
+            return Err(format!("has size {}, which must be above 0", self.size));
+        }
+        Transform::new(LONLAT, &self.crs).map(|_| ())
+    }
+
     /// The metadata's keys and values for the grid. They are strings, as
     /// tippecanoe's other metadata is.
     pub(crate) fn metadata(&self) -> Vec<(String, String)> {
@@ -258,6 +270,11 @@ impl ToGrid {
         })
     }
 
+    /// The grid's CRS.
+    pub fn crs(&self) -> &str {
+        &self.grid.crs
+    }
+
     pub fn world(&self, x: f64, y: f64, zoom: i32) -> (i64, i64) {
         let (wx, wy) = self.world32(x, y).unwrap_or(NOWHERE);
         if zoom >= 32 {
@@ -278,22 +295,18 @@ impl ToGrid {
         };
         let wx = (e - self.grid.left) / self.grid.size * WORLD;
         let wy = (self.grid.top - n) / self.grid.size * WORLD;
-        if !wx.is_finite() || !wy.is_finite() {
+        // not NaN either
+        if !(wx.abs() < FAR && wy.abs() < FAR) {
             return None;
         }
         if let Some((_, back)) = &self.transform
-            && (0.0..=WORLD).contains(&wx)
-            && (0.0..=WORLD).contains(&wy)
             && !same_place(back, back.apply(e, n), (x, y))
         {
-            // A national projection folds the far side of the world back
-            // over the country.
+            // Some projections fold the far side of the world back over
+            // the country or beside it.
             return None;
         }
-        Some((
-            wx.clamp(-FAR, FAR).round() as i64,
-            wy.clamp(-FAR, FAR).round() as i64,
-        ))
+        Some((wx.round() as i64, wy.round() as i64))
     }
 
     /// A box of world coordinates `[x0, y0, x1, y1]` around the box
@@ -316,6 +329,61 @@ impl ToGrid {
         }
         Some(b)
     }
+}
+
+/// Takes the positions out of a geometry of type `t` that have no place in
+/// the grid's CRS, with what is left of a part once it is too short, and a
+/// polygon without its outer ring. Returns whether there were any.
+pub fn keep_placed(geom: &mut DrawVec, t: i32) -> bool {
+    let vertex = |d: &Draw| d.op == VT_MOVETO || d.op == VT_LINETO;
+    if geom.iter().all(|d| !vertex(d) || placed(d)) {
+        return false;
+    }
+    if t == VT_POINT {
+        geom.retain(|d| !vertex(d) || placed(d));
+        return true;
+    }
+    let mut out = DrawVec::new();
+    // whether the next ring is a polygon's outer one, and whether the outer
+    // one is gone
+    let (mut outer, mut gone) = (true, false);
+    let mut i = 0;
+    while i < geom.len() {
+        if !vertex(&geom[i]) {
+            out.push(geom[i]);
+            (outer, gone) = (true, false);
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < geom.len() && geom[j].op == VT_LINETO {
+            j += 1;
+        }
+        let mut part: Vec<Draw> = geom[i..j].iter().filter(|d| placed(d)).copied().collect();
+        let cut = part.len() < j - i;
+        i = j;
+        if cut && t == VT_POLYGON {
+            if let (Some(&a), Some(b)) = (part.first(), part.last())
+                && (a.x, a.y) != (b.x, b.y)
+            {
+                part.push(a);
+            }
+        }
+        let short = cut && part.len() < if t == VT_POLYGON { 4 } else { 2 };
+        if t == VT_POLYGON {
+            gone = if outer { short } else { gone };
+            outer = false;
+        }
+        if short || gone {
+            continue;
+        }
+        for (k, d) in part.iter().enumerate() {
+            let op = if k == 0 { VT_MOVETO } else { VT_LINETO };
+            out.push(Draw::new(op, d.x, d.y));
+        }
+    }
+    *geom = out;
+    true
 }
 
 /// Whether two positions in the CRS that `t` goes to are the same to about
@@ -492,6 +560,57 @@ mod tests {
         );
         // the whole world has no box in the Swiss grid
         assert_eq!(to.around([-180.0, -90.0, 180.0, 90.0]), None);
+    }
+
+    #[test]
+    fn takes_out_what_has_no_place() {
+        use tippecanoe::geometry::{VT_CLOSEPATH, VT_LINE};
+        const N: (i64, i64) = NOWHERE;
+        let ring = |points: &[(i64, i64)]| -> Vec<Draw> {
+            let op = |i| if i == 0 { VT_MOVETO } else { VT_LINETO };
+            let points = points.iter().enumerate();
+            points.map(|(i, p)| Draw::new(op(i), p.0, p.1)).collect()
+        };
+        let end = || vec![Draw::new(VT_CLOSEPATH, 0, 0)];
+        let check = |t: i32, before: Vec<Vec<Draw>>, after: Vec<Vec<Draw>>, any: bool| {
+            let mut geom: DrawVec = before.concat().into_iter().collect();
+            assert_eq!(keep_placed(&mut geom, t), any);
+            let whole = |d: &Draw| (d.op, d.x, d.y);
+            assert_eq!(
+                geom.iter().map(whole).collect::<Vec<_>>(),
+                after.concat().iter().map(whole).collect::<Vec<_>>()
+            );
+        };
+
+        let square = [(0, 0), (9, 0), (9, 9), (0, 9), (0, 0)];
+        let whole = || vec![ring(&square), end()];
+        check(VT_POLYGON, whole(), whole(), false);
+        // the first corner, which closes the ring too
+        check(
+            VT_POLYGON,
+            vec![ring(&[N, (9, 0), (9, 9), (0, 9), N]), end()],
+            vec![ring(&[(9, 0), (9, 9), (0, 9), (9, 0)]), end()],
+            true,
+        );
+        // a hole goes with its outer ring, but not the next polygon
+        check(
+            VT_POLYGON,
+            [vec![ring(&[N, N, N, N]), ring(&square), end()], whole()].concat(),
+            [vec![end()], whole()].concat(),
+            true,
+        );
+        check(
+            VT_LINE,
+            vec![ring(&[N, (1, 1), N, (2, 2)]), ring(&[N, (3, 3)])],
+            vec![ring(&[(1, 1), (2, 2)])],
+            true,
+        );
+        check(
+            VT_POINT,
+            vec![ring(&[(1, 1)]), ring(&[N]), ring(&[(2, 2)])],
+            vec![ring(&[(1, 1)]), ring(&[(2, 2)])],
+            true,
+        );
     }
 
     #[test]

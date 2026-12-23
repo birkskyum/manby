@@ -972,7 +972,9 @@ fn read_inputs1(options: &Options, threads: usize) -> crate::Result<FeatureStore
         };
         let layer = layer_source[&src.layer];
 
-        let bbox = options.bbox.map(arrow::WorldBox::new);
+        let bbox = options
+            .bbox
+            .map(|b| arrow::WorldBox::new(b, options.tile_grid.as_ref()));
         let geopackage = gpkg::is_gpkg(&src.format, &src.file);
         let shapes = shapefile::is_shapefile(&src.format, &src.file);
         if remote::is_remote(&src.file) || geopackage || shapes {

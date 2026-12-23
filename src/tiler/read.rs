@@ -1715,6 +1715,7 @@ fn clip_to_tile(
     let mut quick = quick_check(bbox, z, buffer);
 
     if z == 0
+        && o.wraps
         && (bbox[0] <= (1i64 << 32) * buffer / 256
             || bbox[2] >= (1i64 << 32) - ((1i64 << 32) * buffer / 256))
     {

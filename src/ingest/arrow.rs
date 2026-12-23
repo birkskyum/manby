@@ -45,7 +45,8 @@ use tippecanoe::mvt::{MVT_BOOL, MVT_DOUBLE, MVT_STRING};
 use tippecanoe::platform::FileAt;
 use tippecanoe::projection::PROJECTIONS;
 
-use crate::crs::{Project, Reprojection};
+use crate::crs::grid::placed;
+use crate::crs::{Project, TileGrid, ToGrid};
 use tippecanoe::serial::SerialVal;
 
 use super::chunk::{Chunk, MessageKind};
@@ -460,10 +461,30 @@ pub struct WorldBox {
 
 impl WorldBox {
     /// The box of longitudes and latitudes `[minlon, minlat, maxlon, maxlat]`.
-    pub fn new(b: [f64; 4]) -> WorldBox {
-        let project = PROJECTIONS[0].project;
-        WorldBox::of(project(b[0], b[1], 32), project(b[2], b[3], 32))
+    /// On a tile grid it is the rectangle around it, as `resolve` found that
+    /// there is one.
+    pub fn new(b: [f64; 4], grid: Option<&TileGrid>) -> WorldBox {
+        let Some(grid) = grid else {
+            let project = PROJECTIONS[0].project;
+            return WorldBox::of(project(b[0], b[1], 32), project(b[2], b[3], 32));
+        };
+        let around = ToGrid::new("EPSG:4326", grid)
+            .ok()
+            .and_then(|g| g.around(b));
+        around.map_or(WorldBox::ALL, |[x0, y0, x1, y1]| WorldBox {
+            x0,
+            y0,
+            x1,
+            y1,
+        })
     }
+
+    const ALL: WorldBox = WorldBox {
+        x0: i64::MIN,
+        y0: i64::MIN,
+        x1: i64::MAX,
+        y1: i64::MAX,
+    };
 
     fn of(a: (i64, i64), b: (i64, i64)) -> WorldBox {
         WorldBox {
@@ -498,14 +519,9 @@ fn geometry_box(table: &Table, g: &dyn Array, row: usize, dv: &mut DrawVec) -> O
         geoarrow(g, row, table.encoding, &table.project, dv).is_some()
     };
     if !read {
-        return Some(WorldBox {
-            x0: i64::MIN,
-            y0: i64::MIN,
-            x1: i64::MAX,
-            y1: i64::MAX,
-        });
+        return Some(WorldBox::ALL);
     }
-    let mut points = dv.iter().filter(|d| d.op != VT_CLOSEPATH);
+    let mut points = dv.iter().filter(|d| d.op != VT_CLOSEPATH && placed(d));
     let first = points.next()?;
     let mut b = WorldBox {
         x0: first.x,
@@ -552,6 +568,12 @@ fn statistic(s: Option<&parquet::file::statistics::Statistics>, max: bool) -> Op
 fn stats_box(project: &Project, s: [f64; 4]) -> WorldBox {
     if let Project::Tippecanoe(p) = project {
         return WorldBox::of(p(s[0], s[1], 32), p(s[2], s[3], 32));
+    }
+    if let Project::Grid(g) = project
+        && g.around(s).is_none()
+    {
+        // it reaches beyond what the grid's CRS covers
+        return WorldBox::ALL;
     }
     let mut b = WorldBox::of(project.world(s[0], s[1], 32), project.world(s[2], s[3], 32));
     const STEPS: usize = 8;
@@ -734,16 +756,14 @@ impl Crs {
     /// How the coordinates become world coordinates, or the name of a CRS
     /// that manby doesn't know.
     pub(super) fn project(self, cfg: &Config<'_>) -> Result<Project, String> {
-        Ok(match self {
-            Crs::Unknown => cfg.project.clone(),
-            Crs::LonLat => Project::Tippecanoe(PROJECTIONS[0].project),
-            Crs::WebMercator => Project::Tippecanoe(PROJECTIONS[1].project),
-            // made longitude and latitude by crs-defs' definition of it
-            Crs::Other(name) => match Reprojection::new(&name) {
-                Ok(r) => Project::Crs(std::sync::Arc::new(r)),
-                Err(_) => return Err(name),
-            },
-        })
+        let name = match self {
+            Crs::Unknown => return Ok(cfg.project.clone()),
+            Crs::LonLat => "EPSG:4326".to_string(),
+            Crs::WebMercator => "EPSG:3857".to_string(),
+            // by crs-defs' definition of it
+            Crs::Other(name) => name,
+        };
+        Project::from_crs(&name, cfg.o.tile_grid.as_ref()).map_err(|_| name)
     }
 }
 

@@ -104,6 +104,19 @@ def main():
     assert tiles(out) == (reference, ["points"]), "DuckDB's reading makes different tiles"
     print("a file that GDAL reads: the same tiles")
 
+    # in the CRS of tile_grid, a GeoDataFrame is left as it is
+    lv95 = gdf.cx[6:10, 46:47.5].to_crs(2056)
+    lv95_file = os.path.join(d, "lv95.parquet")
+    lv95.to_parquet(lv95_file)
+    made = []
+    for name, data in [("grid-gdf", lv95), ("grid-parquet", lv95_file)]:
+        out = os.path.join(d, name + ".pmtiles")
+        grid = "EPSG:2056,2419995.75,1350004.29,1024000"
+        manby.tile(data, out, layer="points", maximum_zoom=14, tile_grid=grid, quiet=True)
+        made.append(tiles(out))
+    assert made[0] == made[1] and len(made[0][0]) > 0
+    print("tile_grid: a GeoDataFrame in its CRS")
+
     # h3_sql: DuckDB's aggregates of each cell's points, on the hexagons
     sql = {"mean_score": "avg(score)", "kinds": "count(DISTINCT kind)"}
     for name, data in [("h3sql-gdf", gdf), ("h3sql-parquet", path), ("h3sql-arrow", wkb)]:

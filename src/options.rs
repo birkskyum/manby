@@ -572,7 +572,7 @@ impl Options {
             .clamp(self.minzoom, self.maxzoom.max(self.minzoom))
     }
 
-    /// What `--h3` needs of the other options.
+    /// What `--tile-grid` needs of the other options.
     fn check_tile_grid(&self) -> crate::Result<()> {
         let argv0 = &self.program;
         let Some(grid) = &self.tile_grid else {
@@ -610,6 +610,7 @@ impl Options {
         Ok(())
     }
 
+    /// What `--h3` needs of the other options.
     fn check_h3(&self) -> crate::Result<()> {
         let argv0 = &self.program;
         let refuse = |text: String| Err(Error::new(EXIT_ARGS, format!("{}: {}", argv0, text)));

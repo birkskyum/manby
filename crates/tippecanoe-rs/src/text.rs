@@ -371,12 +371,16 @@ pub fn bit_reverse(mut v: u64) -> u64 {
 }
 
 pub fn truncate_string(s: &str, len: usize) -> String {
-    if s.len() <= len {
-        return s.to_string();
+    String::from_utf8_lossy(truncate_bytes(s.as_bytes(), len)).into_owned()
+}
+
+/// `truncate_string` for text that may not be UTF-8.
+pub fn truncate_bytes(b: &[u8], len: usize) -> &[u8] {
+    if b.len() <= len {
+        return b;
     }
 
     // find the initial byte of a UTF-8 character
-    let b = s.as_bytes();
     let mut i = len;
     while i > 0 {
         if (b[i] & 0x80) == 0 || (b[i] & 0xC0) == 0xC0 {
@@ -385,7 +389,7 @@ pub fn truncate_string(s: &str, len: usize) -> String {
         i -= 1;
     }
 
-    String::from_utf8_lossy(&b[..i]).into_owned()
+    &b[..i]
 }
 
 pub fn starts_with(s: &str, prefix: &str) -> bool {
@@ -395,6 +399,19 @@ pub fn starts_with(s: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncates_between_characters() {
+        let s = "é".repeat(300);
+        // byte 497 is the second of a character
+        assert_eq!(
+            truncate_bytes(s.as_bytes(), 497),
+            "é".repeat(248).as_bytes()
+        );
+        assert_eq!(truncate_string(&s, 497), "é".repeat(248));
+        assert_eq!(truncate_string(&s, 498), "é".repeat(249));
+        assert_eq!(truncate_string("abc", 3), "abc");
+    }
 
     #[test]
     fn utf8_enforcement() {

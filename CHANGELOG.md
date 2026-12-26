@@ -1,5 +1,11 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.22](https://github.com/birkskyum/manby/compare/v0.2.21...v0.2.22) - 2026-12-26
+
+### Dependencies
+
+- Bump mlt-core from 0.28.1 to 0.29.0 ([#166](https://github.com/birkskyum/manby/pull/166))
+
 ## [0.2.21](https://github.com/birkskyum/manby/compare/v0.2.20...v0.2.21) - 2026-12-26
 
 ### Added

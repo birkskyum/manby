@@ -1736,17 +1736,12 @@ pub(crate) fn store_rows(
         for row in 0..batch.num_rows() {
             n += 1;
             let id = if let Some(col) = id_column {
-                // Tippecanoe strips leading zeroes before comparing with a
-                // signed 64-bit ID. Even "0" would remain an attribute.
                 let id = value(batch.column(col).as_ref(), row)
-                    .filter(|v| v.s.parse::<i64>().is_ok_and(|i| i > 0))
+                    .filter(|v| v.s.parse::<u64>().is_ok())
                     .ok_or_else(|| {
                         read_error(
                             path,
-                            format!(
-                                "row {n}: expected a positive integer ID in {field:?} up to {}",
-                                i64::MAX
-                            ),
+                            format!("row {n}: expected an unsigned integer ID in {field:?}"),
                         )
                     })?;
                 Some(id.s)

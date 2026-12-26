@@ -27,7 +27,7 @@ pub(crate) const USAGE: &str = "Usage:
   manby update output.pmtiles changes.geojsonl|changes.parquet
   manby update --recover output.pmtiles
 Use --memory-budget=SIZE [--strict-memory-budget] to control memory per invocation.
-Use unique unsigned GeoJSON IDs or a positive integer GeoParquet ID column.
+Use unique unsigned GeoJSON IDs or a GeoParquet column of unsigned integer IDs.
 Updates use the same format and ID field. A null geometry deletes an ID.";
 
 pub(crate) struct Build {

@@ -25,7 +25,7 @@ A change with geometry replaces the entire feature, including its properties. A 
 
 ### GeoParquet
 
-Use a local `.parquet` or `.geoparquet` file. Name a top-level integer column with `--use-attribute-for-id`. Use values from 1 through 9223372036854775807 so that Tippecanoe's ID conversion promotes each value to a feature ID. Manby saves the column name in the store.
+Use a local `.parquet` or `.geoparquet` file. Name a top-level integer column with `--use-attribute-for-id`. Each row needs its own ID, from 0 through 18446744073709551615. Manby saves the column name in the store.
 
 ```sh
 manby --updatable --use-attribute-for-id=place_id -l places -z12 -o world.pmtiles places.parquet

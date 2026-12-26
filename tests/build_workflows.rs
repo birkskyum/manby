@@ -144,23 +144,24 @@ fn geoparquet_updates_match_full_builds() {
     let moved = (Some(wkb(-135.)), Some("Zürich"));
     let kept = (Some(wkb(46.)), None);
     let added = (Some(wkb(60.)), Some("new"));
-    let ids = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+    // the smallest and the largest ID, in a column of another type than the edits
+    let ids = |v: Vec<u64>| Arc::new(UInt64Array::from(v)) as ArrayRef;
     parquet(
         &w,
         "places.geoparquet",
-        ids(vec![1, i64::MAX, 2]),
+        ids(vec![0, u64::MAX, 2]),
         &[old.clone(), kept.clone(), (Some(wkb(10.)), None)],
     );
     parquet(
         &w,
         "edits.parquet",
-        ids(vec![1, 2, 3, 1]),
+        Arc::new(Int64Array::from(vec![0, 2, 3, 0])),
         &[old, (None, None), added.clone(), moved.clone()],
     );
     parquet(
         &w,
         "result.parquet",
-        ids(vec![1, i64::MAX, 3]),
+        ids(vec![0, u64::MAX, 3]),
         &[moved, kept, added],
     );
     let opts = "-q -z5 -r1 --use-attribute-for-id=key";
@@ -238,10 +239,8 @@ fn geoparquet_rejects_ambiguous_ids_and_rolls_back_bad_edits() {
     let edit = "update out.pmtiles bad.parquet";
     for id in [
         ids(vec![None]),
-        ids(vec![Some(0)]),
         ids(vec![Some(-1)]),
         Arc::new(Float64Array::from(vec![1.])),
-        Arc::new(UInt64Array::from(vec![u64::MAX])),
     ] {
         parquet(&w, "bad.parquet", id, std::slice::from_ref(&row));
         w.run(edit, &[], false);

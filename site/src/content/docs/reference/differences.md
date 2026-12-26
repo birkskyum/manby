@@ -29,6 +29,10 @@ manby shows tippecanoe's progress line, `  42.3%  12/2048/1361`, or with `-u` it
 
 tippecanoe reads the coordinates of every FlatGeobuf file as longitude and latitude. manby reprojects them from the CRS that the file's header names, unless `-s` names one, so a file that GDAL wrote in a national grid needs no `-t_srs`. A file in WGS 84, or without a CRS, makes tippecanoe's tiles.
 
+## IDs from an attribute
+
+With `--use-attribute-for-id`, tippecanoe leaves a feature whose attribute is 0 without an ID, and turns -1 into the ID 18446744073709551615. manby takes 0 as an ID, and leaves a negative number as an attribute with a warning, as tippecanoe does with a negative `id` in GeoJSON. The largest ID, 18446744073709551615, works as well.
+
 ## What tippecanoe does not have
 
 [manby's own options](../options/) lists every option that tippecanoe and tile-join do not have.

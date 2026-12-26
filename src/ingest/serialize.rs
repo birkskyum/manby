@@ -122,10 +122,11 @@ pub struct InFeature<'s> {
     pub full_values: Vec<SerialVal>,
 }
 
+/// `s` without its leading zeroes, but with its last digit, so that an ID of 0
+/// is "0". A negative ID has been refused before this.
 fn strip_zeroes(s: &str) -> &str {
-    // Doesn't do anything special with '-' followed by leading zeros
-    // since integer IDs must be positive
-    s.trim_start_matches('0')
+    let zeroes = s.len() - s.trim_start_matches('0').len();
+    &s[zeroes.min(s.len().saturating_sub(1))..]
 }
 
 /// What `%s` prints of `s`: up to its first NUL.
@@ -630,7 +631,11 @@ pub fn serialize_feature(
 
         if sf.full_keys[iu] == o.attribute_for_id.as_str() {
             let v = &sf.full_values[iu];
-            if v.type_ != MVT_DOUBLE && !a(A_CONVERT_NUMERIC_IDS) {
+            // strtoull takes "", skips spaces and a '+', and wraps a negative
+            // number around, so none of them may reach it (felt/tippecanoe#421)
+            let negative = v.s.starts_with('-');
+            let digit = v.s.starts_with(|c: char| c.is_ascii_digit());
+            if (v.type_ != MVT_DOUBLE && !a(A_CONVERT_NUMERIC_IDS)) || !(negative || digit) {
                 chunk.message(
                     MessageKind::Once("id not a number"),
                     None,
@@ -640,10 +645,18 @@ pub fn serialize_feature(
                         cstr(&v.s)
                     ),
                 );
+            } else if negative {
+                chunk.message(
+                    MessageKind::Once("negative id attribute"),
+                    None,
+                    format!(
+                        "Warning: Can't represent negative feature ID {}",
+                        cstr(&v.s)
+                    ),
+                );
             } else {
                 let s = &v.s;
-                let (u, consumed) = tippecanoe::cstd::strtoull(s, 10);
-                let id_value = u as i64;
+                let (id_value, consumed) = tippecanoe::cstd::strtoull(s, 10);
 
                 if consumed < cstr(s).len() {
                     chunk.message(
@@ -661,7 +674,7 @@ pub fn serialize_feature(
                         format!("Warning: Can't represent too-large feature ID {}", cstr(s)),
                     );
                 } else {
-                    id = id_value as u64;
+                    id = id_value;
                     has_id = true;
                     generate_id = false;
 

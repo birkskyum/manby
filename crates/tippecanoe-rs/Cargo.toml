@@ -45,7 +45,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib"] }
 libc = "0.2"
 memmap2 = "0.9"
 rusqlite = { version = "0.43", features = ["bundled"] }
-flatbuffers = "25"
+flatbuffers = "26"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }

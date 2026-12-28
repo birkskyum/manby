@@ -50,6 +50,8 @@ enum Kind {
     Float,
     Double,
     Text,
+    /// No type, as a view gives the columns it computes, which GDAL reads as text
+    Untyped,
 }
 
 impl Kind {
@@ -59,11 +61,15 @@ impl Kind {
         let t = declared.trim().to_ascii_uppercase();
         let base = t.split('(').next().unwrap_or("").trim();
         Some(match base {
+            "" => Kind::Untyped,
             "BOOLEAN" => Kind::Boolean,
-            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" => Kind::Integer,
+            "TINYINT" | "SMALLINT" | "MEDIUMINT" => Kind::Integer,
             "FLOAT" => Kind::Float,
-            "DOUBLE" | "REAL" => Kind::Double,
-            "TEXT" | "DATE" | "DATETIME" => Kind::Text,
+            "DOUBLE" | "REAL" | "NUMERIC" => Kind::Double,
+            "DATE" | "DATETIME" => Kind::Text,
+            // not in the standard, but GDAL takes INT8 or TEXT_JSON by how it starts
+            _ if base.starts_with("INT") => Kind::Integer,
+            _ if base.starts_with("TEXT") => Kind::Text,
             _ => return None,
         })
     }
@@ -74,7 +80,7 @@ impl Kind {
             Kind::Integer => DataType::Int64,
             Kind::Float => DataType::Float32,
             Kind::Double => DataType::Float64,
-            Kind::Text => DataType::Utf8,
+            Kind::Text | Kind::Untyped => DataType::Utf8,
         }
     }
 }
@@ -184,6 +190,7 @@ fn features(db: &Connection, fname: &str, table: Option<&str>) -> crate::Result<
     };
     let (table, geometry, srs_id) = chosen;
 
+    let view_fid = view_fid(db, &table).map_err(|e| sqlite_error(fname, e))?;
     let mut columns = Vec::new();
     let mut key = None;
     {
@@ -201,7 +208,7 @@ fn features(db: &Connection, fname: &str, table: Option<&str>) -> crate::Result<
             .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
             .map_err(|e| sqlite_error(fname, e))?;
         for (name, declared, pk) in info {
-            if name == geometry {
+            if name == geometry || view_fid.as_ref() == Some(&name) {
                 continue;
             }
             if pk == 1 && declared.eq_ignore_ascii_case("INTEGER") && key.is_none() {
@@ -221,6 +228,30 @@ fn features(db: &Connection, fname: &str, table: Option<&str>) -> crate::Result<
         key,
         columns,
     })
+}
+
+/// The column of a view that is the feature's number for GDAL: one named
+/// `OGC_FID`, or else the first one if it holds integers.
+fn view_fid(db: &Connection, table: &str) -> rusqlite::Result<Option<String>> {
+    let is_view: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND lower(name) = lower(?1))",
+        [table],
+        |r| r.get(0),
+    )?;
+    if !is_view {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare(&format!("SELECT * FROM {} LIMIT 1", quoted(table)))?;
+    let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    if let Some(name) = names.iter().find(|n| n.eq_ignore_ascii_case("OGC_FID")) {
+        return Ok(Some(name.clone()));
+    }
+    let mut rows = stmt.query([])?;
+    let integer = match rows.next()? {
+        Some(row) => matches!(row.get_ref(0)?, ValueRef::Integer(_)),
+        None => false,
+    };
+    Ok(names.into_iter().next().filter(|_| integer))
 }
 
 /// The CRS of `srs_id`, as `authority:code`, or None for longitude and
@@ -274,7 +305,11 @@ impl Rows {
     fn batch(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
         let f = &self.features;
         let mut select = vec![quoted(&f.geometry)];
-        select.extend(f.columns.iter().map(|(name, _)| quoted(name)));
+        select.extend(f.columns.iter().map(|(name, kind)| match kind {
+            // so that numbers are written as SQLite writes them
+            Kind::Untyped => format!("CAST({} AS TEXT)", quoted(name)),
+            _ => quoted(name),
+        }));
         let key = f.key.as_deref().map(quoted);
         let sql = match &key {
             Some(k) => format!(
@@ -365,7 +400,7 @@ impl Builder {
             Kind::Integer => Builder::Integer(Int64Builder::new()),
             Kind::Float => Builder::Float(Float32Builder::new()),
             Kind::Double => Builder::Double(Float64Builder::new()),
-            Kind::Text => Builder::Text(StringBuilder::new()),
+            Kind::Text | Kind::Untyped => Builder::Text(StringBuilder::new()),
         }
     }
 
@@ -434,6 +469,10 @@ mod tests {
         assert_eq!(Kind::of("TEXT(80)"), Some(Kind::Text));
         assert_eq!(Kind::of("float"), Some(Kind::Float));
         assert_eq!(Kind::of("BOOLEAN"), Some(Kind::Boolean));
+        assert_eq!(Kind::of("INT8"), Some(Kind::Integer));
+        assert_eq!(Kind::of("TEXT_JSON"), Some(Kind::Text));
+        assert_eq!(Kind::of("NUMERIC"), Some(Kind::Double));
+        assert_eq!(Kind::of(""), Some(Kind::Untyped));
         assert_eq!(Kind::of("BLOB"), None);
         assert_eq!(Kind::of("MULTIPOLYGON"), None);
     }

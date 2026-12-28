@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::process::exit;
 
 use rusqlite::Connection;
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::ValueRef;
 
 use crate::errors::{EXIT_EXISTS, EXIT_JSON, EXIT_OPEN, EXIT_SQLITE};
 use crate::jsonpull::{JsonPull, JsonType};
@@ -315,8 +315,7 @@ pub fn mbtiles_map_image_to_pmtiles(
                     entries.push(EntryV3::new(tile_id, offset_len.0, offset_len.1 as u32, 1));
                 }
             } else {
-                let _ =
-                    image_stmt.raw_bind_parameter(1, ToSqlOutput::Borrowed(ValueRef::Text(&hsh)));
+                let _ = image_stmt.raw_bind_parameter(1, ValueRef::Text(&hsh));
                 let mut rows = image_stmt.raw_query();
                 let row = match rows.next() {
                     Ok(Some(row)) => row,

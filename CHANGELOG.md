@@ -1,5 +1,23 @@
 The changes in each version of manby, from the titles of the pull requests that made them.
 
+## [0.2.22](https://github.com/birkskyum/manby/compare/v0.2.21...v0.2.22) - 2026-12-28
+
+### Fixed
+
+- Read the computed columns of a GeoPackage view ([#170](https://github.com/birkskyum/manby/pull/170))
+
+### Faster or smaller
+
+- Write one PMTiles entry for a whole run of tiles in manby join ([#172](https://github.com/birkskyum/manby/pull/172))
+- List the tiles of a PMTiles archive in manby join a band at a time ([#171](https://github.com/birkskyum/manby/pull/171))
+
+### Dependencies
+
+- Bump flatbuffers from 25.12.19 to 26.12.11 and arrow to 60.3.0 ([#156](https://github.com/birkskyum/manby/pull/156))
+- Bump rusqlite from 0.43.0 to 0.44.0 ([#157](https://github.com/birkskyum/manby/pull/157))
+- Bump mimalloc from 0.1.52 to 3.7.3 ([#165](https://github.com/birkskyum/manby/pull/165))
+- Bump mlt-core from 0.28.1 to 0.29.0 ([#166](https://github.com/birkskyum/manby/pull/166))
+
 ## [0.2.21](https://github.com/birkskyum/manby/compare/v0.2.20...v0.2.21) - 2026-12-26
 
 ### Added

@@ -265,6 +265,28 @@ fn pmtiles_with_leaf_directories() {
 }
 
 #[test]
+fn pmtiles_long_runs() {
+    let sea = |(z, x, y): (u8, u32, u32)| (z, x, y) != (5, 9, 9);
+    let tiles: Vec<Tile> = (0..32)
+        .flat_map(|x| (0..32).map(move |y| (5, x, y)))
+        .map(|at| (at.0, at.1, at.2, vec![sea(at) as u8]))
+        .collect();
+    let path = temp_path("long-runs.pmtiles");
+    for (long_runs, entries) in [(false, 513), (true, 3)] {
+        let settings = SinkSettings {
+            long_runs,
+            ..settings()
+        };
+        let archive = manby_pmtiles(&path, &tiles, &make_metadata(5), &settings, 4, 1);
+        let header = tippecanoe::pmtiles::deserialize_header(&archive[..127]);
+        assert_eq!(header.addressed_tiles_count, 1024);
+        assert_eq!(header.tile_contents_count, 2);
+        assert_eq!(header.tile_entries_count, entries);
+    }
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
 fn pmtiles_spilled_to_disk() {
     let small_budget = SinkSettings {
         memory_budget: 100_000,

@@ -309,6 +309,7 @@ fn open_output(o: &JoinOptions, tile_format: TileFormat) -> Result<Box<dyn sink:
         tile_compression: !o.no_tile_compression,
         tmpdir: std::env::temp_dir(),
         memory_budget: 16 << 20,
+        long_runs: !o.zlib_tiles,
         tile_format,
         program: o.program.clone(),
         ..Default::default()

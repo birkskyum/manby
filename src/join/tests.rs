@@ -934,6 +934,57 @@ fn batches_never_split_a_tile_and_order_by_zlib_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn bands_list_tiles_in_tile_join_order() {
+    use super::bands::{Bands, end_id};
+    use super::source::Loc;
+    use crate::sink::first_tile_id;
+    use tippecanoe::pmtiles::{EntryV3, tileid_to_zxy};
+
+    let mut rng = Rng(5);
+    let mut entries = Vec::new();
+    let mut id = 0;
+    while id < first_tile_id(8) {
+        if rng.chance(50) {
+            let gap_log2 = rng.below(12);
+            id += rng.below(1 << gap_log2);
+        }
+        let run_log2 = rng.below(12);
+        let run = 1 + rng.below(1 << run_log2);
+        entries.push(EntryV3::new(id, id * 10, 10, run as u32));
+        id += run;
+    }
+    id = first_tile_id(22);
+    for _ in 0..200 {
+        id += rng.next() << 5;
+        let run = 1 + rng.below(40);
+        entries.push(EntryV3::new(id, id * 10, 10, run as u32));
+        id += run;
+    }
+
+    for (minzoom, maxzoom) in [(0, 32), (3, 6)] {
+        let mut expected: Vec<(i64, i64, i64, u64)> = entries
+            .iter()
+            .flat_map(|e| (e.tile_id..end_id(e)).map(|id| (tileid_to_zxy(id), 7 + e.offset)))
+            .map(|(t, offset)| (t.z as i64, t.x as i64, t.y as i64, offset))
+            .filter(|t| t.0 >= minzoom as i64 && t.0 <= maxzoom as i64)
+            .collect();
+        expected.sort_by_key(|t| (t.0, t.1, -t.2));
+        for max_tiles in [1, 100, 5000, u64::MAX] {
+            let mut bands = Bands::new(entries.clone(), 7, minzoom, maxzoom, max_tiles);
+            let mut listed = Vec::new();
+            while let Some(band) = bands.next_band() {
+                assert!(band.len() as u64 <= max_tiles || band.iter().all(|t| t.x == band[0].x));
+                listed.extend(band.into_iter().map(|t| match t.loc {
+                    Loc::Range { offset, len: 10 } => (t.z, t.x, t.y, offset),
+                    loc => panic!("{loc:?}"),
+                }));
+            }
+            assert!(listed == expected, "{max_tiles} tiles a band");
+        }
+    }
+}
+
 /// An unchanged tile keeps its compression only if zlib or libdeflate made
 /// it; any other gzip stream is compressed again.
 #[test]

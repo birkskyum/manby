@@ -7,6 +7,7 @@
 //! same sinks as manby's tiling, PMTiles straight from the tiles.
 
 pub mod args;
+mod bands;
 pub mod csv;
 #[doc(hidden)]
 pub mod key;

@@ -4,7 +4,8 @@
 //! The GeoPackages in tests/gpkg/ are GDAL's of the FlatGeobuf files in
 //! tests/arrow/, as sf wrote them without a spatial index. two.gpkg has two
 //! tables: the wineries, and the lines of -5070.geojson in NAD83 / Conus
-//! Albers.
+//! Albers. view.gpkg has a view of the wineries that computes columns, and
+//! view.fgb is GDAL's of that view, without a spatial index.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -92,6 +93,29 @@ fn same_tiles_as_flatgeobuf() {
             .unwrap();
             assert!(gpkg == fgb, "{} {:?}", case, flags);
         }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_view_keeps_the_columns_it_computes() {
+    let dir = scratch("view");
+    for flags in FLAGS {
+        let gpkg = run(
+            &data("gpkg/view.gpkg"),
+            &dir.join("a.pmtiles"),
+            "view",
+            flags,
+        )
+        .unwrap();
+        let fgb = run(
+            &data("gpkg/view.fgb"),
+            &dir.join("b.pmtiles"),
+            "view",
+            flags,
+        )
+        .unwrap();
+        assert!(gpkg == fgb, "{:?}", flags);
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

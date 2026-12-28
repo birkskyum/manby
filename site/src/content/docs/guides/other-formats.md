@@ -33,7 +33,7 @@ manby -zg --drop-densest-as-needed -o natural-earth.pmtiles \
   -L '{"file":"natural_earth_vector.gpkg","layer":"ne_10m_populated_places"}'
 ```
 
-The tiles are the ones manby makes from the FlatGeobuf file that GDAL writes of the table, with the columns as GDAL types them. The integer primary key is the feature's number, not an attribute, and the coordinates are reprojected from the table's CRS, unless `-s` names another. Reading the 85,186 census tracts from a GeoPackage takes 2.1 s at `-zg --coalesce-densest-as-needed`, against 2.0 s from FlatGeobuf, with no conversion before it.
+The tiles are the ones manby makes from the FlatGeobuf file that GDAL writes of the table, with the columns as GDAL types them. A view's computed columns have no type, so they are text unless the view casts them. The integer primary key, or a view's first column if it holds integers, is the feature's number, not an attribute, and the coordinates are reprojected from the table's CRS, unless `-s` names another. Reading the 85,186 census tracts from a GeoPackage takes 2.1 s at `-zg --coalesce-densest-as-needed`, against 2.0 s from FlatGeobuf, with no conversion before it.
 
 ## From R and Python
 

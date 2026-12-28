@@ -26,7 +26,9 @@ use tippecanoe::jsonpull::{JsonPull, JsonType};
 use tippecanoe::platform::FileAt;
 use tippecanoe::pmtiles::{self, EntryV3, HeaderV3};
 
+use super::bands::{Bands, end_id};
 use crate::mlt::TileFormat;
+use crate::sink::first_tile_id;
 use crate::{Error, Result, TileGrid};
 
 /// File extension of a tile in a directory tileset.
@@ -130,7 +132,8 @@ pub struct Source {
     db: Option<Mutex<Connection>>,
     /// MBTiles: the rows still to come.
     rows: Option<Mutex<Receiver<Vec<TileRef>>>>,
-    /// PMTiles and directories: all the tiles, until taken.
+    bands: Option<Mutex<Bands>>,
+    /// Directories: all the tiles, until taken.
     tiles: Mutex<Option<Vec<TileRef>>>,
 }
 
@@ -300,6 +303,7 @@ fn read_rows(path: &str, mut send: impl FnMut(Vec<TileRef>) -> bool) {
 }
 
 const CHUNK_ROWS: usize = 4096;
+const BAND_TILES: u64 = 1 << 16;
 
 impl Source {
     /// Opens `fname` as tile-join's `tileset_reader` does: a directory, a
@@ -335,6 +339,7 @@ impl Source {
                 map: None,
                 db: None,
                 rows: None,
+                bands: None,
                 tiles: Mutex::new(Some(tiles)),
             })
         } else if tippecanoe::pmtiles_file::pmtiles_has_suffix(fname) {
@@ -370,11 +375,13 @@ impl Source {
             &mut entries,
         )
         .map_err(|e| in_archive(fname, e))?;
-        // pmtiles::entries_tms: a stable sort by zoom, x, then y reversed
-        entries.sort_by(|a: &TileRef, b: &TileRef| {
-            a.z.cmp(&b.z).then(a.x.cmp(&b.x)).then(b.y.cmp(&a.y))
-        });
-        entries.retain(|e| e.z >= minzoom as i64 && e.z <= maxzoom as i64);
+        let bands = Bands::new(
+            entries,
+            header.tile_data_offset,
+            minzoom,
+            maxzoom,
+            BAND_TILES,
+        );
 
         let meta = pmtiles_metadata(&map, &header).ok();
         let generator = meta.as_ref().and_then(|o| json_string(o, "generator"));
@@ -398,7 +405,8 @@ impl Source {
             map: Some(map),
             db: None,
             rows: None,
-            tiles: Mutex::new(Some(entries)),
+            bands: Some(Mutex::new(bands)),
+            tiles: Mutex::new(None),
         })
     }
 
@@ -451,6 +459,7 @@ impl Source {
             map: None,
             db: Some(Mutex::new(db)),
             rows: Some(Mutex::new(receiver)),
+            bands: None,
             tiles: Mutex::new(None),
         })
     }
@@ -466,6 +475,9 @@ impl Source {
 
     /// The next tiles in reading order, or None after the last.
     pub fn next_chunk(&self) -> Option<Vec<TileRef>> {
+        if let Some(bands) = &self.bands {
+            return bands.lock().unwrap_or_else(|p| p.into_inner()).next_band();
+        }
         if let Some(tiles) = self.tiles.lock().unwrap_or_else(|p| p.into_inner()).take() {
             return Some(tiles);
         }
@@ -887,7 +899,7 @@ fn collect_entries(
     h: &HeaderV3,
     offset: u64,
     len: u64,
-    out: &mut Vec<TileRef>,
+    out: &mut Vec<EntryV3>,
 ) -> Result<()> {
     for entry in directory(map, h, offset, len)? {
         if entry.run_length == 0 {
@@ -899,35 +911,16 @@ fn collect_entries(
                 out,
             )?;
         } else {
-            for id in entry.tile_id..entry.tile_id + entry.run_length as u64 {
-                let (z, x, y) = tileid_to_zxy(id)?;
-                out.push(TileRef {
-                    z: z as i64,
-                    x: x as i64,
-                    y: y as i64,
-                    loc: Loc::Range {
-                        offset: h.tile_data_offset + entry.offset,
-                        len: entry.length,
-                    },
-                });
+            if end_id(&entry) > first_tile_id(31) + (1 << 62) {
+                return Err(corrupt("a tile is past zoom 31"));
             }
+            if out.last().is_some_and(|last| end_id(last) > entry.tile_id) {
+                return Err(corrupt("its tiles are out of order"));
+            }
+            out.push(entry);
         }
     }
     Ok(())
-}
-
-/// `pmtiles::tileid_to_zxy`, with its overflow as an error.
-fn tileid_to_zxy(id: u64) -> Result<(u8, u32, u32)> {
-    let mut acc: u64 = 0;
-    for z in 0u8..32 {
-        let n = (1u64 << z) * (1u64 << z);
-        if acc + n > id {
-            let t = pmtiles::tileid_to_zxy(id);
-            return Ok((t.z, t.x, t.y));
-        }
-        acc += n;
-    }
-    Err(corrupt("a tile is past zoom 31"))
 }
 
 /// `pmtiles::find_tile`, including that it narrows the difference of tile
@@ -1083,10 +1076,17 @@ mod corrupt_archives {
         };
         let mut v2 = header(0);
         v2[7] = 2;
-        // a root directory past the end, one of more entries than bytes,
-        // another version, and not PMTiles at all
+        // a root directory past the end, one of more entries than bytes, one
+        // with a tile twice, one past zoom 31, another version, and not
+        // PMTiles at all
         let mut short = header(2);
         short.extend_from_slice(&[5, 0]);
+        let mut twice = header(9);
+        twice.extend_from_slice(&[2, 5, 0, 1, 1, 1, 1, 1, 0]);
+        let mut deep = header(14);
+        deep.push(1);
+        deep.extend_from_slice(&[0x80; 9]);
+        deep.extend_from_slice(&[1, 1, 1, 1]);
         for (name, bytes, what) in [
             (
                 "past.pmtiles",
@@ -1094,6 +1094,8 @@ mod corrupt_archives {
                 "a directory is past the end of the file",
             ),
             ("short.pmtiles", short, "a directory ends early"),
+            ("twice.pmtiles", twice, "its tiles are out of order"),
+            ("deep.pmtiles", deep, "a tile is past zoom 31"),
             ("v2.pmtiles", v2, "only version 3 is supported"),
             (
                 "text.pmtiles",

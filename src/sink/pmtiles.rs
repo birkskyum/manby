@@ -176,6 +176,7 @@ pub struct PmtilesSink {
     tile_format: crate::mlt::TileFormat,
     tmpdir: PathBuf,
     memory_budget: usize,
+    long_runs: bool,
     shards: Vec<Mutex<Shard>>,
     in_memory: AtomicUsize,
     spill: OnceLock<std::result::Result<File, String>>,
@@ -228,6 +229,7 @@ impl PmtilesSink {
             tile_format: settings.tile_format,
             tmpdir: settings.tmpdir.clone(),
             memory_budget: settings.memory_budget,
+            long_runs: settings.long_runs,
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             in_memory: AtomicUsize::new(0),
             spill: OnceLock::new(),
@@ -400,7 +402,7 @@ impl TileSink for PmtilesSink {
         };
 
         let phase = PhaseProgress::new(this.progress, this.progress_interval);
-        let layout = Layout::new(&mut shards, &phase)?;
+        let layout = Layout::new(&mut shards, this.long_runs, &phase)?;
         let show = phase.enabled() && layout.addressed_tiles >= 10_000;
         if show {
             phase.message("Building PMTiles directories...");
@@ -504,7 +506,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(shards: &mut [Shard], phase: &PhaseProgress) -> Result<Layout> {
+    fn new(shards: &mut [Shard], long_runs: bool, phase: &PhaseProgress) -> Result<Layout> {
         let total_tiles: usize = shards.iter().map(|s| s.tiles.len()).sum();
         let show = phase.enabled() && total_tiles >= 10_000;
         if show {
@@ -547,7 +549,7 @@ impl Layout {
 
         // As in mbtiles_map_image_to_pmtiles(), including that a run only
         // grows while the tile follows the run's first tile, so no run is
-        // longer than 2.
+        // longer than 2 without `long_runs`.
         for (k, &(tile_id, key)) in tiles.iter().enumerate() {
             let (s, n) = ((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize);
             let len = shards[s].contents[n].len;
@@ -555,7 +557,11 @@ impl Layout {
             let at = offsets[oi];
             if at != u64::MAX {
                 match entries.last_mut() {
-                    Some(last) if tile_id == last.tile_id + 1 && last.offset == at => {
+                    Some(last)
+                        if last.offset == at
+                            && (last.run_length == 1 || long_runs)
+                            && tile_id == last.tile_id + last.run_length as u64 =>
+                    {
                         last.run_length += 1;
                     }
                     _ => entries.push(EntryV3::new(tile_id, at, len, 1)),

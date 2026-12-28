@@ -94,6 +94,7 @@ pub struct SinkSettings {
     /// PMTiles: bytes of distinct tile data kept in memory; the rest goes to
     /// a temporary file until `finish`.
     pub memory_budget: usize,
+    pub long_runs: bool,
     /// Directory output: threads creating the tile files.
     pub file_writers: usize,
     /// MVT or MapLibre Tiles, which decides the metadata's `format`, the
@@ -115,6 +116,7 @@ impl Default for SinkSettings {
             tile_compression: true,
             tmpdir: PathBuf::from(tippecanoe::platform::default_tmpdir()),
             memory_budget: physical_memory() / 4,
+            long_runs: false,
             file_writers: 4,
             tile_format: TileFormat::Mvt,
             program: "tippecanoe".to_string(),

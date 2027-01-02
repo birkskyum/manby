@@ -122,7 +122,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "flatbuffers",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "zstd",
 ]
 
@@ -1534,6 +1534,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
+
+[[package]]
 name = "manby"
 version = "0.2.22"
 dependencies = [
@@ -1550,7 +1556,7 @@ dependencies = [
  "libc",
  "libdeflater",
  "libz-sys",
- "lz4_flex",
+ "lz4_flex 1.0.1",
  "manby-wagyu",
  "memmap2",
  "mimalloc",
@@ -1827,7 +1833,7 @@ dependencies = [
  "futures",
  "half",
  "hashbrown 0.17.1",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "num-bigint",
  "num-integer",
  "num-traits",
